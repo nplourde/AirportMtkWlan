@@ -1,0 +1,6 @@
+Graft 0.4.0's owned-client SDK files, copied unchanged from its release
+(commit 74c1829cd768951912d29e67ed860ed564ea8d6c), as vendored in reims-vgpu's
+guest/graft/sdk: include/graft/Graft.h and Start.cpp.
+License: GPL-2.0-or-later OR LGPL-3.0-or-later (SPDX header in each file).
+The Graft.kext that runs in the guest must be 0.1.0 or later; reims-ctl's
+OpenCore image already carries it.

@@ -11,6 +11,7 @@
 #include "Apple80211.h"
 
 #include "MtkMwx.hpp"
+#include "MtkPvRadio.hpp"
 
 #define super IOService
 OSDefineMetaClassAndStructors(IOPCIEDeviceWrapper, IOService);
@@ -61,7 +62,12 @@ probe(IOService *provider, SInt32 *score)
     IOPCIDevice* device = OSDynamicCast(IOPCIDevice, provider);
     if (!device)
         return NULL;
-    if (MtkMwx::mwx_match(device)) {
+    if (MtkPvRadio::match(device)) {
+        /* QEMU's paravirtual card: same wrapper, different HAL. */
+        isMatch = true;
+        if (!fHalService)
+            fHalService = new MtkPvRadio;
+    } else if (MtkMwx::mwx_match(device)) {
         isMatch = true;
         if (!fHalService)
             fHalService = new MtkMwx;

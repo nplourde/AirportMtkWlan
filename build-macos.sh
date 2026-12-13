@@ -43,7 +43,7 @@ common_sources=(
 	$(cd "$here" && ls mtk80211/openbsd/net80211/*.c mtk80211/openbsd/net80211/*.cpp)
 	mtk80211/openbsd/sys/arp.c mtk80211/openbsd/sys/_ifq.cpp mtk80211/openbsd/sys/_mbuf.cpp
 	mtk80211/openbsd/sys/_task.cpp
-	SimpleMtkWlan/hal_mwx/MtkMwx.cpp SimpleMtkWlan/MtkLog.cpp
+	SimpleMtkWlan/hal_mwx/MtkMwx.cpp SimpleMtkWlan/hal_pv/MtkPvRadio.cpp SimpleMtkWlan/MtkLog.cpp
 )
 
 # build <name> <bundle id> <Info.plist> <extra defines...> -- <sources...>

@@ -1,0 +1,838 @@
+//
+//  MtkPvRadio.cpp
+//  SimpleMtkWlan
+//
+//  Paravirtual Wi-Fi HAL for QEMU's `reims-wlan-pci`. The device model owns
+//  the synthetic "reims" BSS and splits the air: normal infrastructure frames
+//  terminate inside QEMU, everything else (AWDL, action frames, foreign
+//  BSSes) travels over the host helper's SEQPACKET socket to the real radio.
+//  This driver sees raw 802.11 in both directions on two rings; there is no
+//  firmware, no crypto engine, and no offload path — the AP is open, and
+//  AirDrop encrypts above 802.11.
+//
+//  The ABI is reims-wlan-pci.h's; PV_* constants come from MtkPvRadio.hpp.
+//
+//  SPDX-License-Identifier: GPL-2.0-or-later
+//
+
+#include <compat.h>
+#include "MtkPvRadio.hpp"
+
+#include <IOKit/IOMapper.h>
+
+#define PVLOG(...) printf("MtkPvRadio: " __VA_ARGS__)
+#define PV_UNUSED(x) ((void)(x))
+
+OSDefineMetaClassAndStructors(MtkPvRadio, MtkHalService)
+
+/* ---------------- registers ---------------- */
+
+static inline uint32_t
+pv_r32(struct PvSoftC *sc, uint32_t off)
+{
+	return *(volatile const uint32_t *)(sc->sc_regs + off);
+}
+
+static inline void
+pv_w32(struct PvSoftC *sc, uint32_t off, uint32_t val)
+{
+	*(volatile uint32_t *)(sc->sc_regs + off) = val;
+}
+
+static inline uint64_t
+pv_r64(struct PvSoftC *sc, uint32_t off)
+{
+	return *(volatile const uint64_t *)(sc->sc_regs + off);
+}
+
+static inline void
+pv_w64(struct PvSoftC *sc, uint32_t off, uint64_t val)
+{
+	*(volatile uint64_t *)(sc->sc_regs + off) = val;
+}
+
+/* ---------------- forward ---------------- */
+
+static void	pv_start(struct ifnet *ifp);
+static int	pv_ioctl(struct ifnet *, u_long, caddr_t);
+static void	pv_watchdog(struct ifnet *);
+static int	pv_intr(void *);
+static int	pv_newstate(struct ieee80211com *, enum ieee80211_state, int);
+static int	pv_bgscan(struct ieee80211com *);
+static int	pv_set_key(struct ieee80211com *, struct ieee80211_node *,
+		    struct ieee80211_key *);
+static void	pv_delete_key(struct ieee80211com *, struct ieee80211_node *,
+		    struct ieee80211_key *);
+
+#define PV_DEVNAME(sc)	((sc)->sc_ic.ic_if.if_xname)
+
+/*
+ * The radio's channel is the device's to know: PV_REG_CHANNEL says where the
+ * host left it, and CHANNEL_REQ is the only way to move it (the helper's
+ * regulatory table, not us, decides whether the move happens).
+ */
+static void
+pv_set_channel(struct PvSoftC *sc, uint8_t chan)
+{
+	if (chan == 0 || chan == sc->sc_channel)
+		return;
+	sc->sc_channel = chan;
+	pv_w32(sc, PV_REG_CHANNEL_REQ, chan);
+	PVLOG("%s: channel request %u\n", PV_DEVNAME(sc), chan);
+}
+
+/* ---------------- DMA ---------------- */
+
+static int
+pv_dma_alloc(struct PvSoftC *sc)
+{
+	struct {
+		IOBufferMemoryDescriptor **mem;
+		void **virt;
+		bus_addr_t *pa;
+		size_t size;
+		size_t align;
+		int cached;
+	} what[] = {
+		{ &sc->sc_rxdesc_mem, (void **)&sc->sc_rxdesc,
+		  &sc->sc_rxdesc_pa, PV_RING_COUNT * PV_DESC_SIZE, 4096, 1 },
+		{ &sc->sc_txdesc_mem, (void **)&sc->sc_txdesc,
+		  &sc->sc_txdesc_pa, PV_RING_COUNT * PV_DESC_SIZE, 4096, 1 },
+		{ &sc->sc_rxdata_mem, (void **)&sc->sc_rxdata,
+		  &sc->sc_rxdata_pa, PV_RING_COUNT * PV_FRAME_MAX, 4096, 0 },
+		{ &sc->sc_txdata_mem, (void **)&sc->sc_txdata,
+		  &sc->sc_txdata_pa, PV_RING_COUNT * PV_FRAME_MAX, 4096, 0 },
+	};
+
+	for (auto &w : what) {
+		bus_dma_segment_t seg;
+		int rsegs;
+		int error;
+		if (w.cached)
+			error = bus_dmamem_alloc_cached(NULL, w.size, w.align,
+			    &seg, &rsegs);
+		else
+			error = bus_dmamem_alloc(NULL, w.size, w.align, 0,
+			    &seg, 1, &rsegs, 0);
+		if (error || seg.buf == NULL) {
+			PVLOG("dma alloc %zu failed (%d)\n", w.size, error);
+			return ENOMEM;
+		}
+		*w.mem = seg.buf;
+		*w.pa = seg.ds_addr;
+		void *kva = NULL;
+		if (bus_dmamem_map(NULL, &seg, 1, w.size, &kva, 0) != 0 ||
+		    kva == NULL) {
+			PVLOG("dma map %zu failed\n", w.size);
+			return ENOMEM;
+		}
+		*w.virt = kva;
+		memset(kva, 0, w.size);
+	}
+
+	/* Offer every RX slot: capacity in LEN, buffer in ADDR, FLAGS zero. */
+	for (uint32_t i = 0; i < PV_RING_COUNT; i++) {
+		sc->sc_rxdesc[i].len = PV_FRAME_MAX;
+		sc->sc_rxdesc[i].flags = 0;
+		sc->sc_rxdesc[i].addr =
+		    htole64(sc->sc_rxdata_pa + (uint64_t)i * PV_FRAME_MAX);
+		sc->sc_txdesc[i].addr =
+		    htole64(sc->sc_txdata_pa + (uint64_t)i * PV_FRAME_MAX);
+	}
+	return 0;
+}
+
+static void
+pv_dma_release(struct PvSoftC *sc)
+{
+	if (sc->sc_txdata_mem) { sc->sc_txdata_mem->complete();
+		sc->sc_txdata_mem->release(); sc->sc_txdata_mem = NULL; }
+	if (sc->sc_rxdata_mem) { sc->sc_rxdata_mem->complete();
+		sc->sc_rxdata_mem->release(); sc->sc_rxdata_mem = NULL; }
+	if (sc->sc_txdesc_mem) { sc->sc_txdesc_mem->complete();
+		sc->sc_txdesc_mem->release(); sc->sc_txdesc_mem = NULL; }
+	if (sc->sc_rxdesc_mem) { sc->sc_rxdesc_mem->complete();
+		sc->sc_rxdesc_mem->release(); sc->sc_rxdesc_mem = NULL; }
+}
+
+/* ---------------- TX ---------------- */
+
+static inline uint32_t
+pv_tx_room(struct PvSoftC *sc)
+{
+	uint32_t cons = pv_r32(sc, PV_REG_TX_CONSUMER);
+	return (uint32_t)PV_RING_COUNT - (sc->sc_tx_prod - cons);
+}
+
+/* Copy one defragmented frame into the next TX slot and kick. Frees m. */
+static int
+pv_tx_frame(struct PvSoftC *sc, struct mbuf *m)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	uint32_t len;
+
+	if ((m = m_defrag(m, M_DONTWAIT)) == NULL)
+		return ENOBUFS;
+	len = mbuf_pkthdr_len(m);
+	if (len == 0 || len > PV_FRAME_MAX) {
+		m_freem(m);
+		ifp->if_oerrors++;
+		return EMSGSIZE;
+	}
+	uint32_t idx = sc->sc_tx_prod & (PV_RING_COUNT - 1);
+	if (mbuf_copydata(m, 0, len, sc->sc_txdata + (size_t)idx * PV_FRAME_MAX) != 0) {
+		m_freem(m);
+		return ENOMEM;
+	}
+	sc->sc_txdesc[idx].len = len;
+	sc->sc_txdesc[idx].flags = 0;
+	/* Produce, then kick: the device re-reads the slot on the drain. */
+	sc->sc_tx_prod++;
+	pv_w32(sc, PV_REG_TX_PRODUCER, sc->sc_tx_prod);
+	pv_w32(sc, PV_REG_TX_KICK, 1);
+	m_freem(m);
+	sc->sc_tx_pkts++;
+	return 0;
+}
+
+static void
+pv_start(struct ifnet *ifp)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	int borrowed;
+	int s = splnet();
+
+	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd)) {
+		splx(s);
+		return;
+	}
+
+	for (;;) {
+		/* Management frames first; they must flow in every state. */
+		m = mq_dequeue(&ic->ic_mgtq);
+		if (m != NULL) {
+			ni = (struct ieee80211_node *)mbuf_pkthdr_rcvif(m);
+			borrowed = 1;
+			goto sendit;
+		}		if (ic->ic_state != IEEE80211_S_RUN ||
+		    (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
+			break;
+		if (pv_tx_room(sc) == 0) {
+			/* Stop pulling; the TX interrupt restarts us. */
+			ifq_set_oactive(&ifp->if_snd);
+			break;
+		}
+		m = ifq_dequeue(&ifp->if_snd);
+		if (m == NULL)
+			break;
+		if ((m = ieee80211_encap(ifp, m, &ni)) == NULL) {
+			ifp->if_oerrors++;
+			continue;
+		}
+		borrowed = 0;
+	sendit:
+		if (pv_tx_room(sc) == 0) {
+			/* Should not happen for management; do not lose it. */
+			mq_enqueue(&ic->ic_mgtq, m);
+			ifq_set_oactive(&ifp->if_snd);
+			break;
+		}
+		(void)pv_tx_frame(sc, m);
+		if (!borrowed && ni != NULL)
+			ieee80211_release_node(ic, ni);
+	}
+	splx(s);
+}
+
+/* ---------------- RX ---------------- */
+
+static void
+pv_rx_drain(struct PvSoftC *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	struct mbuf_list mlout = MBUF_LIST_INITIALIZER();
+	uint32_t prod = pv_r32(sc, PV_REG_RX_PRODUCER);
+
+	while (sc->sc_rx_cons != prod) {
+		uint32_t idx = sc->sc_rx_cons & (PV_RING_COUNT - 1);
+		uint32_t len = sc->sc_rxdesc[idx].len;
+		sc->sc_rx_cons++;
+		pv_w32(sc, PV_REG_RX_CONSUMER, sc->sc_rx_cons);
+		/* Re-offer the slot whatever happens to this frame. */
+		sc->sc_rxdesc[idx].len = PV_FRAME_MAX;
+
+		if (len == 0 || len > PV_FRAME_MAX) {
+			sc->sc_rx_drop++;
+			continue;
+		}
+		struct mbuf *m = MCLGETL(NULL, M_DONTWAIT, len);
+		if (m == NULL) {
+			sc->sc_rx_drop++;
+			continue;
+		}
+		if (mbuf_copyback(m, 0, len,
+		    sc->sc_rxdata + (size_t)idx * PV_FRAME_MAX) != 0) {
+			m_freem(m);
+			sc->sc_rx_drop++;
+			continue;
+		}
+		struct ieee80211_rxinfo rxi;
+		memset(&rxi, 0, sizeof(rxi));
+		rxi.rxi_rssi = -45;		/* the register ABI carries no
+						 * signal yet; honest middle */
+		rxi.rxi_chan = sc->sc_channel;
+
+		struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+		struct ieee80211_node *ni = ieee80211_find_rxnode(ic, wh);
+		ieee80211_inputm(ifp, m, ni, &rxi, &mlout);
+		ieee80211_release_node(ic, ni);
+		sc->sc_rx_pkts++;
+	}
+	if (!ml_empty(&mlout))
+		if_input(ifp, &mlout);
+}
+
+/* ---------------- interrupt ---------------- */
+
+static int
+pv_intr(void *arg)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)arg;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	int s = splnet();
+	uint32_t status = pv_r32(sc, PV_REG_INT_STATUS);
+
+	if (status == 0) {
+		splx(s);
+		return 0;
+	}
+	pv_w32(sc, PV_REG_INT_STATUS, status);	/* write-1-to-clear */
+
+	if (status & PV_INT_RX)
+		pv_rx_drain(sc);
+	if (status & PV_INT_TX) {
+		if (ifq_is_oactive(&ifp->if_snd)) {
+			ifq_clr_oactive(&ifp->if_snd);
+			pv_start(ifp);
+		}
+	}
+	if (status & PV_INT_RADIO)
+		PVLOG("%s: radio link now %u\n", PV_DEVNAME(sc),
+		    pv_r32(sc, PV_REG_RADIO));
+	splx(s);
+	return 0;
+}
+
+/* ---------------- 802.11 glue ---------------- */
+
+static int
+pv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
+
+	/* Follow the radio before any state that puts frames on it. */
+	if (nstate == IEEE80211_S_SCAN || nstate == IEEE80211_S_AUTH ||
+	    nstate == IEEE80211_S_ASSOC)
+		pv_set_channel(sc, (uint8_t)pv_r32(sc, PV_REG_CHANNEL));
+	return (*sc->sc_newstate)(ic, nstate, arg);
+}
+
+/*
+ * Scan the only channel the radio can hear without moving it: send one
+ * broadcast probe request where the device already sits; beacons and probe
+ * responses come back through the ring and into the core's scan table.
+ * TODO (Phase 2, next step): hop by asking CHANNEL_REQ per channel — the
+ * helper's regulatory gate is the authority on which hops it will honor.
+ */
+static int
+pv_bgscan(struct ieee80211com *ic)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
+	struct mbuf *m;
+	struct ieee80211_frame *wh;
+	uint8_t *item;
+	static const uint8_t bcast[IEEE80211_ADDR_LEN] = {
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	const uint16_t hdrlen = sizeof(struct ieee80211_frame);
+	const uint16_t bodylen = 14; /* cap(2) tsf(8) listen(2) any-SSID(2) */
+
+	pv_set_channel(sc, (uint8_t)pv_r32(sc, PV_REG_CHANNEL));
+
+	m = m_gethdr(M_DONTWAIT, MT_DATA);
+	if (m == NULL)
+		return ENOBUFS;
+	mbuf_setlen(m, hdrlen + bodylen);
+	mbuf_pkthdr_setlen(m, hdrlen + bodylen);
+	wh = mtod(m, struct ieee80211_frame *);
+	memset(wh, 0, sizeof(*wh));
+	wh->i_fc[0] = IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_PROBEREQ;
+	wh->i_fc[1] = 0;
+	IEEE80211_ADDR_COPY(wh->i_addr1, bcast);
+	IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
+	IEEE80211_ADDR_COPY(wh->i_addr3, bcast);
+	item = (uint8_t *)(wh + 1);
+	item[0] = IEEE80211_CAPINFO_ESS & 0xff;
+	item[1] = IEEE80211_CAPINFO_ESS >> 8;
+	memset(item + 2, 0, 8);		/* timestamp */
+	item[10] = 1; item[11] = 0;	/* listen interval */
+	item[12] = 0; item[13] = 0;	/* SSID element, length 0: any */
+	if (pv_tx_frame(sc, m) != 0) {
+		PVLOG("%s: bgscan probe request lost\n", PV_DEVNAME(sc));
+		return EIO;
+	}
+	return 0;
+}
+
+static int
+pv_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
+    struct ieee80211_key *k)
+{
+	/* The synthetic AP is open; AWDL data is unencrypted at 802.11.
+	 * If a key ever must live "in hardware", this is where the control
+	 * message would go — for now, refuse cleanly and let the core's
+	 * software crypto decide (TODO Phase 2: software CCMP via the core). */
+	PV_UNUSED(ic); PV_UNUSED(ni); PV_UNUSED(k);
+	return -1;
+}
+
+static void
+pv_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
+    struct ieee80211_key *k)
+{
+	PV_UNUSED(ic); PV_UNUSED(ni); PV_UNUSED(k);
+}
+
+static void
+pv_watchdog(struct ifnet *ifp)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)ifp->if_softc;
+	PVLOG("%s: watchdog; tx=%u rx=%u drop=%u\n", PV_DEVNAME(sc),
+	    sc->sc_tx_pkts, sc->sc_rx_pkts, sc->sc_rx_drop);
+}
+
+static int
+pv_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
+{
+	int s = splnet();
+	int err = 0;
+
+	switch (cmd) {
+	case SIOCSIFADDR:
+		ifp->if_flags |= IFF_UP;
+		/* FALLTHROUGH */
+	case SIOCSIFFLAGS:
+		if (ifp->if_flags & IFF_UP) {
+			if (!(ifp->if_flags & IFF_RUNNING)) {
+				struct PvSoftC *sc =
+				    (struct PvSoftC *)ifp->if_softc;
+				ifp->if_flags |= IFF_RUNNING;
+				PV_UNUSED(sc);
+			}
+		} else {
+			if (ifp->if_flags & IFF_RUNNING)
+				ifp->if_flags &= ~IFF_RUNNING;
+		}
+		break;
+	default:
+		err = ieee80211_ioctl(ifp, cmd, data);
+		break;
+	}
+	splx(s);
+	return err;
+}
+
+/* ---------------- net80211 attach ---------------- */
+
+static const uint8_t pv_channels_5ghz[] = {
+	36, 40, 44, 48, 52, 56, 60, 64,
+	100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+	149, 153, 157, 161, 165,
+};
+static const uint8_t pv_channels_2ghz[] = {
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+};
+
+static int
+pv_attach_net(struct PvSoftC *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	uint8_t i, chan;
+
+	ic->ic_softc = sc;
+	strlcpy(ifp->if_xname, "pvw0", IFNAMSIZ);
+	ifp->if_softc = sc;
+	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+	ifp->if_ioctl = pv_ioctl;
+	ifp->if_start = pv_start;
+	ifp->if_watchdog = pv_watchdog;
+	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_mac);
+
+	ic->ic_phytype = IEEE80211_T_OFDM;
+	ic->ic_opmode = IEEE80211_M_STA;
+	ic->ic_state = IEEE80211_S_INIT;
+	/* Plain station: no HT/VHT/HE, no offloads, no monitor on a
+	 * paravirtual radio that has none. QoS stays (WMM is expected). */
+	ic->ic_caps =
+	    IEEE80211_C_WEP | IEEE80211_C_RSN |
+	    IEEE80211_C_SCANALL | IEEE80211_C_SCANALLBAND |
+	    IEEE80211_C_SHSLOT | IEEE80211_C_SHPREAMBLE |
+	    IEEE80211_C_QOS;
+
+	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
+	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
+
+	for (i = 0; i < nitems(pv_channels_5ghz); i++) {
+		chan = pv_channels_5ghz[i];
+		ic->ic_channels[chan].ic_freq =
+		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ);
+		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A;
+		if (chan >= 52 && chan <= 144)
+			ic->ic_channels[chan].ic_flags |=
+			    IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE;
+	}
+	for (i = 0; i < nitems(pv_channels_2ghz); i++) {
+		chan = pv_channels_2ghz[i];
+		ic->ic_channels[chan].ic_freq =
+		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_2GHZ);
+		ic->ic_channels[chan].ic_flags =
+		    IEEE80211_CHAN_CCK | IEEE80211_CHAN_OFDM |
+		    IEEE80211_CHAN_DYN | IEEE80211_CHAN_2GHZ;
+	}
+	ieee80211_channel_init(ifp);
+	ic->ic_ibss_chan = &ic->ic_channels[1];
+	ic->ic_max_rssi = 100;
+
+	if_attach(ifp);
+	ieee80211_ifattach(ifp, getController());
+	sc->sc_net_attached = true;
+	ieee80211_media_init(ifp);
+
+	ic->ic_bgscan_start = pv_bgscan;
+	ic->ic_set_key = pv_set_key;
+	ic->ic_delete_key = pv_delete_key;
+	sc->sc_newstate = ic->ic_newstate;
+	ic->ic_newstate = pv_newstate;
+
+	PVLOG("%s: net80211 attached, mac %s\n", PV_DEVNAME(sc),
+	    ether_sprintf(ic->ic_myaddr));
+	return 0;
+}
+
+/* ---------------- HAL ---------------- */
+
+bool
+MtkPvRadio::match(IOPCIDevice *device)
+{
+	if (device == NULL)
+		return false;
+	uint16_t vendor = device->configRead16(kIOPCIConfigVendorID);
+	uint16_t product = device->configRead16(kIOPCIConfigDeviceID);
+	return vendor == 0x1234 && product == 0x574c;
+}
+
+bool
+MtkPvRadio::attach(IOPCIDevice *device)
+{
+	if (com != NULL)
+		return true;
+	IOMapper::checkForSystemMapper();
+	com = (struct PvSoftC *)malloc(sizeof(*com), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	if (com == NULL)
+		return false;
+	struct PvSoftC *sc = com;
+	sc->sc_pci = device;
+
+	sc->sc_map = device->mapDeviceMemoryWithRegister(
+	    kIOPCIConfigBaseAddress0);
+	if (sc->sc_map == NULL) {
+		PVLOG("BAR0 map failed\n");
+		free(sc, M_DEVBUF); com = NULL;
+		return false;
+	}
+	sc->sc_regs = (volatile uint8_t *)sc->sc_map->getVirtualAddress();
+
+	uint32_t id = pv_r32(sc, PV_REG_ID);
+	if (id != 'RWLP' || pv_r32(sc, PV_REG_VERSION) != 1) {
+		PVLOG("id %c%c%c%c version %u unsupported\n", id, id >> 8,
+		    id >> 16, id >> 24, pv_r32(sc, PV_REG_VERSION));
+		sc->sc_map->release();
+		free(sc, M_DEVBUF); com = NULL;
+		return false;
+	}
+
+	/* MAC: the controller's address if the front end set one, else a
+	 * locally-administered random. The device learns it via MAC_KICK and
+	 * derives the AP's BSSID from it (locally-administered bit flipped). */
+	IOEthernetAddress hwaddr;
+	IOEthernetController *c = getController();
+	memset(hwaddr.bytes, 0, sizeof(hwaddr.bytes));
+	if (c != NULL)
+		c->getEthernetAddress(&hwaddr);
+	int empty = 1;
+	for (int i = 0; i < 6; i++)
+		if (hwaddr.bytes[i] != 0)
+			empty = 0;
+	if (empty) {
+		hwaddr.bytes[0] = 0x02;
+		hwaddr.bytes[1] = arc4random() & 0xff;
+		hwaddr.bytes[2] = arc4random() & 0xff;
+		hwaddr.bytes[3] = arc4random() & 0xff;
+		hwaddr.bytes[4] = arc4random() & 0xff;
+		hwaddr.bytes[5] = arc4random() & 0xff;
+	}
+	memcpy(sc->sc_mac, hwaddr.bytes, 6);
+	if (c != NULL)
+		c->setEthernetAddress(hwaddr);
+	pv_w32(sc, PV_REG_MAC_LO, sc->sc_mac[0] | (sc->sc_mac[1] << 8) |
+	    (sc->sc_mac[2] << 16) | (sc->sc_mac[3] << 24));
+	pv_w32(sc, PV_REG_MAC_HI, sc->sc_mac[4] | (sc->sc_mac[5] << 8));
+	pv_w32(sc, PV_REG_MAC_KICK, 1);
+
+	if (pv_dma_alloc(sc) != 0) {
+		pv_dma_release(sc);
+		sc->sc_map->release();
+		free(sc, M_DEVBUF); com = NULL;
+		return false;
+	}
+
+	/* MSI: the compat shim finds the PCIMessaged vector and lets
+	 * IOPCIFamily program it. */
+	struct pci_attach_args pa;
+	memset(&pa, 0, sizeof(pa));
+	pa.pa_tag = device;
+	pa.workloop = getMainWorkLoop();
+	pci_intr_handle_t ih = NULL;
+	if (pci_intr_map(&pa, &ih) != 0 || ih == NULL) {
+		PVLOG("intr map failed\n");
+		pv_dma_release(sc);
+		sc->sc_map->release();
+		free(sc, M_DEVBUF); com = NULL;
+		return false;
+	}
+	sc->sc_ih = pci_intr_establish(pa.pa_pc, ih, IPL_NET, pv_intr, sc,
+	    "pvradio");
+	if (sc->sc_ih == NULL) {
+		PVLOG("intr establish failed\n");
+		pv_dma_release(sc);
+		sc->sc_map->release();
+		free(sc, M_DEVBUF); com = NULL;
+		return false;
+	}
+
+	if (pv_attach_net(sc) != 0) {
+		pci_intr_disestablish(pa.pa_pc, sc->sc_ih);
+		sc->sc_ih = NULL;
+		pv_dma_release(sc);
+		sc->sc_map->release();
+		free(sc, M_DEVBUF); com = NULL;
+		return false;
+	}
+
+	PVLOG("attached at BAR %p; radio %s\n", (void *)sc->sc_regs,
+	    pv_r32(sc, PV_REG_RADIO) ? "up" : "down (helper not yet Hello?)");
+	return true;
+}
+
+void
+MtkPvRadio::detach(IOPCIDevice *device)
+{
+	if (com == NULL)
+		return;
+	struct PvSoftC *sc = com;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+
+	pv_w32(sc, PV_REG_CONTROL, 0);
+	pv_w32(sc, PV_REG_INT_ENABLE, 0);
+	if (sc->sc_ih != NULL) {
+		pci_intr_disestablish(NULL, sc->sc_ih);
+		sc->sc_ih = NULL;
+	}
+	if (sc->sc_net_attached) {
+		ieee80211_ifdetach(ifp);
+		/* if_input-side teardown lives with ieee80211_ifdetach in
+		 * this tree, as in mwx. */
+		sc->sc_net_attached = false;
+	}
+	pv_dma_release(sc);
+	if (sc->sc_map != NULL) {
+		sc->sc_map->release();
+		sc->sc_map = NULL;
+	}
+	free(sc, M_DEVBUF);
+	com = NULL;
+	PV_UNUSED(device);
+}
+
+IOReturn
+MtkPvRadio::enable(IONetworkInterface *interface)
+{
+	if (com == NULL)
+		return kIOReturnNotAttached;
+	struct PvSoftC *sc = com;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+
+	if (ifp->if_flags & IFF_RUNNING)
+		return kIOReturnSuccess;
+
+	/* Rings first, then the door. */
+	pv_w64(sc, PV_REG_RX_BASE, sc->sc_rxdesc_pa);
+	pv_w32(sc, PV_REG_RX_COUNT, PV_RING_COUNT);
+	pv_w32(sc, PV_REG_RX_CONSUMER, sc->sc_rx_cons);
+	pv_w64(sc, PV_REG_TX_BASE, sc->sc_txdesc_pa);
+	pv_w32(sc, PV_REG_TX_COUNT, PV_RING_COUNT);
+	pv_w32(sc, PV_REG_TX_PRODUCER, sc->sc_tx_prod);
+	pv_w32(sc, PV_REG_INT_ENABLE, PV_INT_RX | PV_INT_TX | PV_INT_RADIO);
+	pv_w32(sc, PV_REG_CONTROL, PV_CTRL_ENABLE);
+	ifp->if_flags |= IFF_RUNNING;
+	pv_start(ifp);
+
+	PVLOG("%s: enabled; radio %u channel %u\n", PV_DEVNAME(sc),
+	    pv_r32(sc, PV_REG_RADIO), pv_r32(sc, PV_REG_CHANNEL));
+	return kIOReturnSuccess;
+}
+
+IOReturn
+MtkPvRadio::disable(IONetworkInterface *interface)
+{
+	if (com == NULL)
+		return kIOReturnSuccess;
+	struct PvSoftC *sc = com;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+
+	if (!(ifp->if_flags & IFF_RUNNING))
+		return kIOReturnSuccess;
+	pv_w32(sc, PV_REG_CONTROL, 0);
+	pv_w32(sc, PV_REG_INT_ENABLE, 0);
+	ifp->if_flags &= ~IFF_RUNNING;
+	ifq_clr_oactive(&ifp->if_snd);
+	PVLOG("%s: disabled\n", PV_DEVNAME(sc));
+	return kIOReturnSuccess;
+}
+
+struct ieee80211com *
+MtkPvRadio::get80211Controller()
+{
+	return com != NULL ? &com->sc_ic : NULL;
+}
+
+MtkDriverInfo *
+MtkPvRadio::getDriverInfo()
+{
+	return this;
+}
+
+MtkDriverController *
+MtkPvRadio::getDriverController()
+{
+	return this;
+}
+
+void
+MtkPvRadio::free()
+{
+	if (com != NULL) {
+		free(com, M_DEVBUF);
+		com = NULL;
+	}
+	super::free();
+}
+
+/* ---------------- MtkDriverInfo ---------------- */
+
+const char *
+MtkPvRadio::getFirmwareVersion()
+{
+	return "pv-1";
+}
+
+const char *
+MtkPvRadio::getFirmwareName()
+{
+	return "reims-wlan-pci";
+}
+
+int16_t
+MtkPvRadio::getBSSNoise()
+{
+	return -95;
+}
+
+bool
+MtkPvRadio::is5GBandSupport()
+{
+	return true;
+}
+
+int
+MtkPvRadio::getTxNSS()
+{
+	return 1;
+}
+
+UInt32
+MtkPvRadio::supportedFeatures()
+{
+	return kIONetworkFeatureMultiPages;
+}
+
+const char *
+MtkPvRadio::getFirmwareCountryCode()
+{
+	return "CA";	/* the host helper's regulatory truth; TODO: follow
+			 * setCountryCode once WCL pushes one through. */
+}
+
+IOReturn
+MtkPvRadio::setCountryCode(const char *cc)
+{
+	/* The helper owns regulatory; nothing to program. */
+	PV_UNUSED(cc);
+	return kIOReturnSuccess;
+}
+
+uint32_t
+MtkPvRadio::getTxQueueSize()
+{
+	return PV_RING_COUNT;
+}
+
+uint32_t
+MtkPvRadio::getRxRateKbps()
+{
+	return 0;	/* the register ABI carries no RX rate yet */
+}
+
+int
+MtkPvRadio::getRxRateMcs()
+{
+	return -1;
+}
+
+void
+MtkPvRadio::clearScanningFlags()
+{
+}
+
+void
+MtkPvRadio::suspend()
+{
+	if (com != NULL) {
+		pv_w32(com, PV_REG_CONTROL, 0);
+		pv_w32(com, PV_REG_INT_ENABLE, 0);
+	}
+}
+
+void
+MtkPvRadio::resume()
+{
+	if (com != NULL) {
+		pv_w32(com, PV_REG_INT_ENABLE, PV_INT_RX | PV_INT_TX | PV_INT_RADIO);
+		pv_w32(com, PV_REG_CONTROL, PV_CTRL_ENABLE);
+	}
+}

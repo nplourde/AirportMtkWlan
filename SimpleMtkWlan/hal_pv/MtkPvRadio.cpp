@@ -19,6 +19,7 @@
 #include "MtkPvRadio.hpp"
 
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOLib.h>		/* IOSleep */
 
 /* Same aliases the mwx HAL uses: this tree's names are _ifnet and __mbuf. */
 #define ifnet _ifnet
@@ -109,16 +110,19 @@ static void	pv_delete_key(struct ieee80211com *, struct ieee80211_node *,
 /*
  * The radio's channel is the device's to know: PV_REG_CHANNEL says where the
  * host left it, and CHANNEL_REQ is the only way to move it (the helper's
- * regulatory table, not us, decides whether the move happens).
+ * regulatory table, not us, decides whether the move happens). True when a
+ * request left: the radio will be somewhere else in ~0.2 s, and frames sent
+ * before that would be on the old channel.
  */
-static void
+static bool
 pv_set_channel(struct PvSoftC *sc, uint8_t chan)
 {
 	if (chan == 0 || chan == sc->sc_channel)
-		return;
+		return false;
 	sc->sc_channel = chan;
 	pv_w32(sc, PV_REG_CHANNEL_REQ, chan);
 	PVLOG("%s: channel request %u\n", PV_DEVNAME(sc), chan);
+	return true;
 }
 
 /* ---------------- DMA ---------------- */
@@ -349,6 +353,9 @@ pv_intr(void *arg)
 	int s = splnet();
 	uint32_t status = pv_r32(sc, PV_REG_INT_STATUS);
 
+	/* newstate runs re-entrant from here; nothing below may sleep. */
+	sc->sc_in_rx = true;
+
 	if (status == 0) {
 		splx(s);
 		return 0;
@@ -366,35 +373,60 @@ pv_intr(void *arg)
 	if (status & PV_INT_RADIO)
 		PVLOG("%s: radio link now %u\n", PV_DEVNAME(sc),
 		    pv_r32(sc, PV_REG_RADIO));
+	sc->sc_in_rx = false;
 	splx(s);
 	return 0;
 }
 
 /* ---------------- 802.11 glue ---------------- */
 
+/* The helper re-creates its monitor vif on every channel change (~0.2 s). */
+#define PV_CHANNEL_SETTLE_MS 300
+
+/*
+ * Follow the radio before any state that puts frames on it — and drive the
+ * handshake mwx leaves to firmware: open-system AUTH here, (re)assoc there.
+ * The core's input path advances AUTH -> ASSOC -> RUN as the answers arrive
+ * through the ring; its mgmt timer retries if a frame was lost, including
+ * one sent while the radio was still tuning to the target's channel.
+ */
 static int
 pv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
+	struct ieee80211_node *ni = ic->ic_bss;
 
-	/* Follow the radio before any state that puts frames on it. */
-	if (nstate == IEEE80211_S_SCAN || nstate == IEEE80211_S_AUTH ||
-	    nstate == IEEE80211_S_ASSOC)
+	switch (nstate) {
+	case IEEE80211_S_SCAN:
 		pv_set_channel(sc, (uint8_t)pv_r32(sc, PV_REG_CHANNEL));
+		break;
+	case IEEE80211_S_AUTH:
+	case IEEE80211_S_ASSOC:
+		if (pv_set_channel(sc,
+		    (uint8_t)ieee80211_chan2ieee(ic, ni->ni_chan)) &&
+		    !sc->sc_in_rx)
+			IOSleep(PV_CHANNEL_SETTLE_MS);
+		if (nstate == IEEE80211_S_AUTH) {
+			IEEE80211_SEND_MGMT(ic, ni,
+			    IEEE80211_FC0_SUBTYPE_AUTH,
+			    IEEE80211_AUTH_OPEN_REQUEST);
+		} else {
+			IEEE80211_SEND_MGMT(ic, ni,
+			    ni->ni_fails++ > 2 ?
+			    IEEE80211_FC0_SUBTYPE_REASSOC_REQ :
+			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+		}
+		break;
+	default:
+		break;
+	}
 	return (*sc->sc_newstate)(ic, nstate, arg);
 }
 
-/*
- * Scan the only channel the radio can hear without moving it: send one
- * broadcast probe request where the device already sits; beacons and probe
- * responses come back through the ring and into the core's scan table.
- * TODO (Phase 2, next step): hop by asking CHANNEL_REQ per channel — the
- * helper's regulatory gate is the authority on which hops it will honor.
- */
+/* Build and send one broadcast probe request; frees m on every path. */
 static int
-pv_bgscan(struct ieee80211com *ic)
+pv_send_probe(struct PvSoftC *sc, struct ieee80211com *ic)
 {
-	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
 	struct mbuf *m;
 	struct ieee80211_frame *wh;
 	uint8_t *item;
@@ -402,8 +434,6 @@ pv_bgscan(struct ieee80211com *ic)
 		0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 	const uint16_t hdrlen = sizeof(struct ieee80211_frame);
 	const uint16_t bodylen = 14; /* cap(2) tsf(8) listen(2) any-SSID(2) */
-
-	pv_set_channel(sc, (uint8_t)pv_r32(sc, PV_REG_CHANNEL));
 
 	m = m_gethdr(M_DONTWAIT, MT_DATA);
 	if (m == NULL)
@@ -423,9 +453,33 @@ pv_bgscan(struct ieee80211com *ic)
 	memset(item + 2, 0, 8);		/* timestamp */
 	item[10] = 1; item[11] = 0;	/* listen interval */
 	item[12] = 0; item[13] = 0;	/* SSID element, length 0: any */
-	if (pv_tx_frame(sc, m) != 0) {
-		PVLOG("%s: bgscan probe request lost\n", PV_DEVNAME(sc));
-		return EIO;
+	return pv_tx_frame(sc, m);
+}
+
+/*
+ * Hop, dwell, probe: the helper re-tunes the physical radio on request
+ * (~0.2 s to re-create its monitor vif) and honors CHANNEL_REQ only for
+ * its regulatory allow-list — the same {6, 44, 149} table as
+ * crates/reims-wifi-radio's tx_allowed(), which is the authority. Beacons
+ * and probe answers come back through the ring into the core's scan table
+ * while we dwell.
+ */
+#define PV_SCAN_LISTEN_MS 200
+static const uint8_t pv_scan_chans[] = { 6, 44, 149 };
+
+static int
+pv_bgscan(struct ieee80211com *ic)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
+	unsigned i;
+
+	/* Called from a work-loop or task thread — never from pv_intr. */
+	for (i = 0; i < sizeof(pv_scan_chans) / sizeof(pv_scan_chans[0]);
+	    i++) {
+		pv_set_channel(sc, pv_scan_chans[i]);
+		IOSleep(PV_CHANNEL_SETTLE_MS);
+		(void)pv_send_probe(sc, ic);
+		IOSleep(PV_SCAN_LISTEN_MS);
 	}
 	return 0;
 }
@@ -730,6 +784,15 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 	pv_w32(sc, PV_REG_CONTROL, PV_CTRL_ENABLE);
 	ifp->if_flags |= IFF_RUNNING;
 	pv_start(ifp);
+
+	/*
+	 * Airport answers every scan request with "error 22" while the core
+	 * still sits in IEEE80211_S_INIT; mwx leaves INIT by kicking off
+	 * ieee80211_begin_scan() at the end of init, so do the same. With no
+	 * dwell timer armed the core's own channel walker stays parked in S
+	 * SCAN — pv_bgscan is the scan for this device.
+	 */
+	ieee80211_begin_scan(ifp);
 
 	PVLOG("%s: enabled; radio %u channel %u\n", PV_DEVNAME(sc),
 	    pv_r32(sc, PV_REG_RADIO), pv_r32(sc, PV_REG_CHANNEL));

@@ -96,6 +96,7 @@ struct PvSoftC {
 
 	uint8_t sc_mac[6];
 	uint8_t sc_channel;	/* last CHANNEL_REQ we asked for */
+	bool sc_in_rx;		/* newstate runs re-entrant from pv_intr */
 
 	bool sc_net_attached;
 	bool sc_running;

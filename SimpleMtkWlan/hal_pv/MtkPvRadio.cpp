@@ -321,6 +321,34 @@ pv_rx_drain(struct PvSoftC *sc)
 			sc->sc_rx_drop++;
 			continue;
 		}
+		/*
+		 * mbuf_allocpacket reserves capacity but leaves each segment's
+		 * length at zero, and copyback walks the chain by length: set
+		 * the lengths across the chain before copying, as hal_mwx does.
+		 * Without this net80211 and the IP stack receive a frame whose
+		 * length disagrees with its data; the mismatch corrupts the
+		 * mbuf/cluster pools and the guest panics minutes into any data
+		 * session (MCHECK m_type garbage, NULL derefs in _m_get and
+		 * _m_drop_extended on unrelated senders).
+		 */
+		{
+			size_t remaining = len;
+			struct mbuf *seg;
+			for (seg = m; seg != NULL; seg = mbuf_next(seg)) {
+				size_t capacity =
+				    mbuf_len(seg) + mbuf_trailingspace(seg);
+				size_t used =
+				    remaining < capacity ? remaining : capacity;
+				mbuf_setlen(seg, used);
+				remaining -= used;
+			}
+			if (remaining != 0) {
+				m_freem(m);
+				sc->sc_rx_drop++;
+				continue;
+			}
+		}
+		mbuf_pkthdr_setlen(m, len);
 		if (mbuf_copyback(m, 0, len,
 		    sc->sc_rxdata + (size_t)idx * PV_FRAME_MAX,
 		    M_DONTWAIT) != 0) {

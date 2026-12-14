@@ -61,7 +61,7 @@ MCLGETL(struct mbuf *m, int how, size_t len)
 	return m;
 }
 
-#define PVLOG(...) printf("MtkPvRadio: " __VA_ARGS__)
+#define PVLOG(...) IOLog("pvdbg2: pv " __VA_ARGS__)
 #define PV_UNUSED(x) ((void)(x))
 
 OSDefineMetaClassAndStructors(MtkPvRadio, MtkHalService)
@@ -100,6 +100,7 @@ static void	pv_watchdog(struct ifnet *);
 static int	pv_intr(void *);
 static int	pv_newstate(struct ieee80211com *, enum ieee80211_state, int);
 static int	pv_bgscan(struct ieee80211com *);
+extern "C" void	MtkPvMark(struct ieee80211com *, int);
 static int	pv_set_key(struct ieee80211com *, struct ieee80211_node *,
 		    struct ieee80211_key *);
 static void	pv_delete_key(struct ieee80211com *, struct ieee80211_node *,
@@ -396,12 +397,17 @@ pv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
 	struct ieee80211_node *ni = ic->ic_bss;
 
+	MtkPvMark(ic, 5 + nstate);
 	switch (nstate) {
 	case IEEE80211_S_SCAN:
+		PVLOG("newstate SCAN from %d in_rx %d\n", ic->ic_state,
+		    sc->sc_in_rx);
 		pv_set_channel(sc, (uint8_t)pv_r32(sc, PV_REG_CHANNEL));
 		break;
 	case IEEE80211_S_AUTH:
 	case IEEE80211_S_ASSOC:
+		PVLOG("newstate %d from %d chan %u\n", nstate, ic->ic_state,
+		    ieee80211_chan2ieee(ic, ni->ni_chan));
 		if (pv_set_channel(sc,
 		    (uint8_t)ieee80211_chan2ieee(ic, ni->ni_chan)) &&
 		    !sc->sc_in_rx)
@@ -418,6 +424,7 @@ pv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		}
 		break;
 	default:
+		PVLOG("newstate %d from %d\n", nstate, ic->ic_state);
 		break;
 	}
 	return (*sc->sc_newstate)(ic, nstate, arg);
@@ -442,8 +449,7 @@ pv_send_probe(struct PvSoftC *sc, struct ieee80211com *ic)
 	mbuf_pkthdr_setlen(m, hdrlen + bodylen);
 	wh = mtod(m, struct ieee80211_frame *);
 	memset(wh, 0, sizeof(*wh));
-	wh->i_fc[0] = IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_PROBE_REQ;
-	wh->i_fc[1] = 0;
+	wh->i_fc[0] = IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_PROBE_REQ;	wh->i_fc[1] = 0;
 	IEEE80211_ADDR_COPY(wh->i_addr1, bcast);
 	IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
 	IEEE80211_ADDR_COPY(wh->i_addr3, bcast);
@@ -454,6 +460,39 @@ pv_send_probe(struct PvSoftC *sc, struct ieee80211com *ic)
 	item[10] = 1; item[11] = 0;	/* listen interval */
 	item[12] = 0; item[13] = 0;	/* SSID element, length 0: any */
 	return pv_tx_frame(sc, m);
+}
+
+/*
+ * Debug breadcrumbs while the kprintf path is unreachable: a management
+ * frame of subtype 13 (action, which the device forwards untouched) whose
+ * total length is 96 + code. QEMU's reims-wlan-pci reports every short frame
+ * it forwards, so the host's qemu.log reads as a trace of the driver's
+ * state machine.
+ */
+extern "C" void
+MtkPvMark(struct ieee80211com *ic, int code)
+{
+	struct PvSoftC *sc = (struct PvSoftC *)ic->ic_softc;
+	struct mbuf *m;
+	struct ieee80211_frame *wh;
+	static const uint8_t bcast[IEEE80211_ADDR_LEN] = {
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	const uint16_t len = 96 + (uint16_t)code;
+
+	if (sc == NULL || sc->sc_map == NULL)
+		return;
+	m = m_gethdr(M_DONTWAIT, MT_DATA);
+	if (m == NULL)
+		return;
+	mbuf_setlen(m, len);
+	mbuf_pkthdr_setlen(m, len);
+	wh = mtod(m, struct ieee80211_frame *);
+	memset(wh, 0, len);
+	wh->i_fc[0] = IEEE80211_FC0_TYPE_MGT | (13 << 4);
+	IEEE80211_ADDR_COPY(wh->i_addr1, bcast);
+	IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
+	IEEE80211_ADDR_COPY(wh->i_addr3, bcast);
+	(void)pv_tx_frame(sc, m);
 }
 
 /*
@@ -474,6 +513,8 @@ pv_bgscan(struct ieee80211com *ic)
 	unsigned i;
 
 	/* Called from a work-loop or task thread — never from pv_intr. */
+	PVLOG("bgscan start\n");
+	MtkPvMark(ic, 1);
 	for (i = 0; i < sizeof(pv_scan_chans) / sizeof(pv_scan_chans[0]);
 	    i++) {
 		pv_set_channel(sc, pv_scan_chans[i]);
@@ -481,6 +522,16 @@ pv_bgscan(struct ieee80211com *ic)
 		(void)pv_send_probe(sc, ic);
 		IOSleep(PV_SCAN_LISTEN_MS);
 	}
+	PVLOG("bgscan done\n");
+	MtkPvMark(ic, 2);
+	/*
+	 * mwx's firmware reports scan completion and the core then ends the
+	 * scan; here the sweep above is the whole scan, so end it. That is
+	 * what fires IEEE80211_EVT_SCAN_DONE, which completes the WCL scan
+	 * the family is waiting on, and it lands the core back in INIT so
+	 * the next request starts a fresh session.
+	 */
+	ieee80211_end_scan(&ic->ic_if);
 	return 0;
 }
 
@@ -773,7 +824,21 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 	if (ifp->if_flags & IFF_RUNNING)
 		return kIOReturnSuccess;
 
-	/* Rings first, then the door. */
+	/*
+	 * Rings first, then the door.
+	 *
+	 * Writing RX_COUNT and TX_COUNT resets the device's producer and
+	 * consumer to 0, so the software indices restart with them. Echoing
+	 * the old ones back was a poison pill: the device then reads its
+	 * producer minus consumer as an unsigned sea, calls the RX ring full
+	 * forever — no enqueue, no RX interrupt, nothing ever drains — and
+	 * TX drains a lap of stale descriptors. Radio power cycles, joins
+	 * that power-cycle, and resume all land here with live counters.
+	 */
+	for (uint32_t i = 0; i < PV_RING_COUNT; i++)
+		sc->sc_rxdesc[i].len = PV_FRAME_MAX;	/* re-offer every slot */
+	sc->sc_rx_cons = 0;
+	sc->sc_tx_prod = 0;
 	pv_w64(sc, PV_REG_RX_BASE, sc->sc_rxdesc_pa);
 	pv_w32(sc, PV_REG_RX_COUNT, PV_RING_COUNT);
 	pv_w32(sc, PV_REG_RX_CONSUMER, sc->sc_rx_cons);
@@ -792,6 +857,7 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 	 * dwell timer armed the core's own channel walker stays parked in S
 	 * SCAN — pv_bgscan is the scan for this device.
 	 */
+	MtkPvMark(&sc->sc_ic, 10);
 	ieee80211_begin_scan(ifp);
 
 	PVLOG("%s: enabled; radio %u channel %u\n", PV_DEVNAME(sc),

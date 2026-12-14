@@ -581,11 +581,18 @@ MtkPvRadio::match(IOPCIDevice *device)
 bool
 MtkPvRadio::attach(IOPCIDevice *device)
 {
-	if (com != NULL)
+	/*
+	 * `get80211Controller()` may have been called before us (the Airport
+	 * front end wraps ic_event_handler pre-attach, and mwx allocates sc
+	 * there), so "com is set" no longer means "attached": check the BAR
+	 * map, which only attach fills in.
+	 */
+	if (com != NULL && com->sc_map != NULL)
 		return true;
 	IOMapper::checkForSystemMapper();
-	com = (struct PvSoftC *)malloc(sizeof(*com), M_DEVBUF,
-	    M_WAITOK | M_ZERO);
+	if (com == NULL)
+		com = (struct PvSoftC *)malloc(sizeof(*com), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
 	if (com == NULL)
 		return false;
 	struct PvSoftC *sc = com;
@@ -750,7 +757,17 @@ MtkPvRadio::disable(IONetworkInterface *interface)
 struct ieee80211com *
 MtkPvRadio::get80211Controller()
 {
-	return com != NULL ? &com->sc_ic : NULL;
+	/*
+	 * The Airport front end writes ic_event_handler (and reads ic_caps)
+	 * before it calls attach(), exactly like the itlwm fork this descends
+	 * from; mwx allocates the softc lazily here for that reason. Returning
+	 * NULL pre-attach instead writes through it: a boot-time kernel fault
+	 * that takes the VM down before a single PV register is touched.
+	 */
+	if (com == NULL)
+		com = (struct PvSoftC *)malloc(sizeof(*com), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
+	return com == NULL ? NULL : &com->sc_ic;
 }
 
 MtkDriverInfo *

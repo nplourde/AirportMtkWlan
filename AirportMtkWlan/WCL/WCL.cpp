@@ -215,8 +215,8 @@ IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1
         case 10: return self->accessWCLRSN(static_cast<apple80211_rsn_ie_data *>(a2), false);
         case 0: return self->beginWCLScan(static_cast<apple80211ScanRequest *>(a2));
         case 1: return self->beginWCLJoin(static_cast<apple80211AssocCandidates *>(a2));
-        case 2: return self->abortWCLJoin();
-        case 3: return self->leaveWCLNetwork();
+        case 2: XYLog("WCL msg: abortWCLJoin\n"); return self->abortWCLJoin();
+        case 3: XYLog("WCL msg: leaveWCLNetwork\n"); return self->leaveWCLNetwork();
         case 6: return self->copyWCLExtendedBss(a2);
         case 7:
             if (!a2 || !self->wclBssValid || !self->wclAssociatedBeacons)
@@ -581,8 +581,10 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         MtkPvMark(ic, 27);
         return !supported ? kIOReturnUnsupported : kIOReturnBusy;
     }
-    if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+    if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
+        XYLog("beginWCLJoin: state %d, leaving before rejoin\n", ic->ic_state);
         leaveWCLNetwork();
+    }
     ieee80211_disable_rsn(ic);
     ieee80211_disable_wep(ic);
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
@@ -709,6 +711,8 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
     joinTimer->setTimeoutMS(25000);
+    XYLog("JOIN ARMED state=%d scan_idle=%d des_bssid=%s\n", ic->ic_state,
+          ic->ic_wcl_scan_idle, ether_sprintf(ic->ic_des_bssid));
     MtkPvMark(ic, 28);
     if (ic->ic_state == IEEE80211_S_SCAN && ic->ic_wcl_scan_idle) {
         // The stack waits for us between scans (ieee80211_end_scan).
@@ -716,6 +720,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         ieee80211_next_scan(&ic->ic_if);
     }
     if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+        XYLog("join rollback: newstate(S_SCAN) failed from state %d\n", ic->ic_state);
         joinPending = false;
         joinTimer->cancelTimeout();
         ic->ic_wcl_join_requested = false;
@@ -822,6 +827,8 @@ void AirportItlwmSkywalkInterface::wclScanKick(OSObject *owner, IOTimerEventSour
 IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 {
     ieee80211com *ic = fHalService->get80211Controller();
+    XYLog("leaveWCLNetwork: state=%d join_req=%d scan_idle=%d\n", ic->ic_state,
+          ic->ic_wcl_join_requested, ic->ic_wcl_scan_idle);
     /* Explicitly deauthenticate PMF/Hotspot APs before dropping to SCAN. */
     if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss &&
         (ic->ic_state == IEEE80211_S_ASSOC || ic->ic_state == IEEE80211_S_RUN)) {
@@ -931,6 +938,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         case IEEE80211_EVT_DRIVER_STOPPED: {
             bool ready = code == IEEE80211_EVT_DRIVER_READY;
             if (!ready) {
+                XYLog("driver stopped: aborting pending join\n");
                 instance->setEAPOLTransport(false);
                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
                 finishWCLJoin(1, 0, kIOReturnOffline);

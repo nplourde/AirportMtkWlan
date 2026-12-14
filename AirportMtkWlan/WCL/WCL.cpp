@@ -82,7 +82,16 @@ bool AirportItlwmSkywalkInterface::initWCL()
     joinTimer = IOTimerEventSource::timerEventSource(this, wclJoinTimeout);
     if (!joinTimer)
         return false;
-    return instance->getWorkQueue()->addEventSource(joinTimer) == kIOReturnSuccess;
+    if (instance->getWorkQueue()->addEventSource(joinTimer) != kIOReturnSuccess)
+        return false;
+    scanKickTimer = IOTimerEventSource::timerEventSource(this, wclScanKick);
+    if (!scanKickTimer) {
+        joinTimer->cancelTimeout();
+        joinTimer->getWorkLoop()->removeEventSource(joinTimer);
+        OSSafeReleaseNULL(joinTimer);
+        return false;
+    }
+    return instance->getWorkQueue()->addEventSource(scanKickTimer) == kIOReturnSuccess;
 }
 
 void AirportItlwmSkywalkInterface::stopWCL()
@@ -97,6 +106,12 @@ void AirportItlwmSkywalkInterface::stopWCL()
         if (joinTimer->getWorkLoop())
             joinTimer->getWorkLoop()->removeEventSource(joinTimer);
         OSSafeReleaseNULL(joinTimer);
+    }
+    if (scanKickTimer) {
+        scanKickTimer->cancelTimeout();
+        if (scanKickTimer->getWorkLoop())
+            scanKickTimer->getWorkLoop()->removeEventSource(scanKickTimer);
+        OSSafeReleaseNULL(scanKickTimer);
     }
     if (scanSource)
         scanSource->cancelTimeout();
@@ -177,6 +192,8 @@ void AirportItlwmSkywalkInterface::free()
         stopWCL();
     IO80211InfraProtocol::free();
 }
+
+extern "C" void MtkPvMark(struct ieee80211com *, int);
 
 IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1, void *a2, void *)
 {
@@ -294,6 +311,13 @@ IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *reque
     if (!AirportWCL::decodeScan(request, 0x1550, scan))
         return kIOReturnBadArgument;
     ieee80211com *ic = fHalService->get80211Controller();
+    IOLog("pvdbg2: wcl beginScan state %d pending %d join %d bgscan %d "
+          "type %d chans %u\n", ic->ic_state, scanPending, joinPending,
+          !!(ic->ic_flags & IEEE80211_F_BGSCAN), scan.type,
+          scan.channelCount);
+    MtkPvMark(ic, 23);
+    MtkPvMark(ic, 24 + (scanPending ? 1 : 0) + (joinPending ? 2 : 0) +
+        ((ic->ic_flags & IEEE80211_F_BGSCAN) ? 4 : 0));
     if (!(ic->ic_if.if_flags & IFF_RUNNING))
         return kIOReturnNotReady;
     // Clear stale F_BGSCAN left if the link exited RUN while a background scan ran.
@@ -336,42 +360,36 @@ IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *reque
     ic->ic_wcl_scan_restricted = scan.channelCount != 0;
     memcpy(ic->ic_wcl_scan_channels, scan.channels, sizeof(scan.channels));
     scanSource->setTimeoutMS(20000);
-    if (ic->ic_state == IEEE80211_S_RUN) {
-        ic->ic_wcl_scan_cache_ok =
-            !scan.ssidLength && !scan.targets.count && !RB_EMPTY(&ic->ic_tree);
-        ieee80211_begin_cache_bgscan(&ic->ic_if);
-        ic->ic_wcl_scan_cache_ok = false;
-        if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
-            ic->ic_wcl_scan_requested = false;
-            if (!RB_EMPTY(&ic->ic_tree)) {
-                replayWCLCachedScan(scan);
-                scanCompleted = true;
-                scanSource->setTimeoutMS(1);
-                return kIOReturnSuccess;
-            }
-            scanPending = false;
-            scanSource->cancelTimeout();
-            return kIOReturnBusy;
-        }
-    } else if (ic->ic_state != IEEE80211_S_SCAN) {
-        int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
-        if (error) {
-            scanPending = false;
-            ic->ic_wcl_scan_requested = false;
-            scanSource->cancelTimeout();
-            return kIOReturnError;
-        }
-    } else if (ic->ic_wcl_scan_idle) {
-        // The stack waits for us between scans (ieee80211_end_scan).
-        ic->ic_wcl_scan_idle = false;
-        scanSkipCompletion = false;
-        ieee80211_next_scan(&ic->ic_if);
-    }
+    MtkPvMark(ic, 4);
+    /*
+     * The core's scan module walks channels in bookkeeping only: it has no
+     * dwell timer and never hops this paravirtual radio (pv_newstate keeps
+     * the helper on its current channel through S_SCAN), so kicking
+     * ieee80211_begin_scan() here lets SCAN_DONE race the probe responses
+     * still crossing the ring -- the 0-vs-2 flakiness. Instead defer by a
+     * few ms to wclScanKick, on this sleepable work queue, which opens the
+     * core session and then runs the HAL's dwell sweep (ic_bgscan_start =
+     * pv_bgscan): hop {6,44,149}, settle, probe, listen. That sweep ends
+     * itself with ieee80211_end_scan, whose SCAN_DONE completes this WCL
+     * scan with the table the sweep just filled. The 20 s timeout above
+     * still guards a sweep that never runs.
+     */
+    if (scanKickTimer)
+        scanKickTimer->setTimeoutMS(5);
+    else if (ic->ic_state == IEEE80211_S_SCAN) {
+        scanSkipCompletion = true;
+        ieee80211_end_scan(&ic->ic_if);
+        ieee80211_begin_scan(&ic->ic_if);
+    } else
+        ieee80211_begin_scan(&ic->ic_if);
     return kIOReturnSuccess;
 }
 
 void AirportItlwmSkywalkInterface::finishWCLScan(IOReturn status)
 {
+    IOLog("pvdbg2: wcl finishScan status 0x%x pending %d\n", status,
+          scanPending);
+    MtkPvMark(fHalService->get80211Controller(), 6);
     if (!scanPending)
         return;
     scanPending = false;
@@ -758,6 +776,27 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
     }
 }
 
+void AirportItlwmSkywalkInterface::wclScanKick(OSObject *owner, IOTimerEventSource *)
+{
+    auto self = OSDynamicCast(AirportItlwmSkywalkInterface, owner);
+    if (!self || self->wclStopping || !self->scanPending || !self->fHalService)
+        return;
+    ieee80211com *ic = self->fHalService->get80211Controller();
+    MtkPvMark(ic, 8);
+    /*
+     * Open a core scan session (F_ASCAN drives the active probes and the
+     * input path's scan-table inserts), then run the HAL's dwell sweep on
+     * this work-queue thread: pv_bgscan sleeps between hops and probes,
+     * and pv_intr drains probe responses on the main work loop meanwhile.
+     * The sweep's ieee80211_end_scan fires SCAN_DONE, which completes the
+     * WCL scan; with no sweep, at least the begin_scan probes stand, and
+     * the family's 20 s timeout closes the gap as before.
+     */
+    ieee80211_begin_scan(&ic->ic_if);
+    if (ic->ic_bgscan_start)
+        (*ic->ic_bgscan_start)(ic);
+}
+
 IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 {
     ieee80211com *ic = fHalService->get80211Controller();
@@ -972,6 +1011,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             break;
         }
         case IEEE80211_EVT_SCAN_DONE:
+            IOLog("pvdbg2: wcl evt SCAN_DONE pending %d\n", scanPending);
+            MtkPvMark(ic, 7);
             if (scanPending) {
                 if (scanSkipCompletion)
                     scanSkipCompletion = false;

@@ -436,6 +436,7 @@ private:
     void deferWCLCountryUpdate();
     void updateWCLLinkQuality(bool = false);
     static void wclJoinTimeout(OSObject *, IOTimerEventSource *);
+    static void wclScanKick(OSObject *, IOTimerEventSource *);
     IOReturn beginWCLScan(apple80211ScanRequest *);
     void clearWCLPMKSA();
     IOReturn installWCLKey(apple80211_key *);
@@ -450,6 +451,7 @@ private:
     void replayWCLCachedScan(const AirportWCL::ScanRequest &);
     void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t);
     IOTimerEventSource *joinTimer;
+    IOTimerEventSource *scanKickTimer = nullptr;
     uint8_t joinBSSID[6];
     bool scanPending;
     bool scanCompleted;

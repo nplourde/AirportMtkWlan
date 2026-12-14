@@ -1614,6 +1614,20 @@ ieee80211_end_scan(struct _ifnet *ifp)
     } else if (selbs == NULL)
         goto notfound;
     
+#ifdef AIRPORT_WCL
+    /*
+     * macOS asks for every scan and joins only what it picked, so a scan
+     * that merely found candidates must not associate behind its back the
+     * way net80211 does: park idle and hand control back. startWCLJoin()
+     * sets ic_wcl_join_requested to reach the join below on purpose.
+     */
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_state != IEEE80211_S_RUN &&
+        !ic->ic_wcl_join_requested) {
+        ieee80211_reset_scan(ifp);
+        ic->ic_wcl_scan_idle = true;
+        return;
+    }
+#endif
     ieee80211_node_join_bss(ic, selbs);
 }
 

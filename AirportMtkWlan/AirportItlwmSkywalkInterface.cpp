@@ -1030,10 +1030,13 @@ getLINK_CHANGED_EVENT_DATA(struct apple80211_link_changed_event_data *ed)
     return kIOReturnSuccess;
 }
 
+extern "C" void MtkPvMark(struct ieee80211com *, int);
+
 IOReturn AirportItlwmSkywalkInterface::
 setSCAN_REQ(struct apple80211_scan_data *sd)
 {
     struct ieee80211com *ic = fHalService->get80211Controller();
+    MtkPvMark(ic, 21);
 #if 0
     XYLog("%s Type: %u BSS Type: %u PHY Mode: %u Dwell time: %u Rest time: %u Num channels: %u SSID: %s BSSID: %s\n",
           __FUNCTION__,
@@ -1048,7 +1051,14 @@ setSCAN_REQ(struct apple80211_scan_data *sd)
 #endif
     if (fScanResultWrapping)
         return 22;
-    if (ic->ic_state <= IEEE80211_S_INIT)
+    /*
+     * The mwx gate below refuses scans until the firmware has booted past
+     * INIT. MtkPvRadio has no firmware: the device answers as soon as its
+     * rings run, which is exactly what IFF_RUNNING reports. Keeping the
+     * mwx gate here would strand ic_state at INIT after every completed
+     * scan, and every later scan would time out in the family.
+     */
+    if (!(ic->ic_if.if_flags & IFF_RUNNING))
         return 22;
     if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST || sd->scan_type == APPLE80211_SCAN_TYPE_PASSIVE) {
         if (scanSource) {

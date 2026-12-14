@@ -871,9 +871,19 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 	 * ieee80211_begin_scan() at the end of init, so do the same. With no
 	 * dwell timer armed the core's own channel walker stays parked in S
 	 * SCAN — pv_bgscan is the scan for this device.
+	 *
+	 * But only from S_INIT. setHardwareAddress runs disable+enable to
+	 * apply a private address mid-association, so this can fire with the
+	 * core in AUTH/ASSOC/RUN; there begin_scan → next_scan →
+	 * newstate(S_SCAN) lands on the "beacon miss" branch, which ran
+	 * free_allnodes(ic, 1): it frees ic_bss, leaves ic->ic_bss dangling,
+	 * and the very next line dereferences it — a use-after-free while TX
+	 * is in flight on another CPU (find_txnode refs ic_bss per frame).
+	 * A re-enable must not tear down a live association.
 	 */
 	MtkPvMark(&sc->sc_ic, 10);
-	ieee80211_begin_scan(ifp);
+	if (sc->sc_ic.ic_state == IEEE80211_S_INIT)
+		ieee80211_begin_scan(ifp);
 
 	if (sc->sc_ic.ic_event_handler)
 		sc->sc_ic.ic_event_handler(&sc->sc_ic,

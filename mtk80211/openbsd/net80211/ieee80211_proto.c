@@ -1572,7 +1572,18 @@ justcleanup:
 			timeout_del(&ic->ic_bgscan_timeout);
 			ic->ic_bgscan_fail = 0;
 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
-			ieee80211_free_allnodes(ic, 1);
+			/*
+			 * Keep ic_bss alive: free_allnodes(ic, 1) frees it and
+			 * leaves ic->ic_bss dangling, and the fall-through below
+			 * (find_node on ic_bss->ni_macaddr) plus
+			 * ieee80211_begin_scan → next_scan (ni_chan) dereference it
+			 * right away — a use-after-free whenever TX is in flight,
+			 * since find_txnode refs ic_bss per frame. node_detach NULLs
+			 * ic_bss before its free_allnodes(1) for the same reason.
+			 * 0 frees the cached peers and keeps the BSS node for the
+			 * rescan/rejoin that follows.
+			 */
+			ieee80211_free_allnodes(ic, 0);
 			/* FALLTHROUGH */
 		case IEEE80211_S_AUTH:
 		case IEEE80211_S_ASSOC:

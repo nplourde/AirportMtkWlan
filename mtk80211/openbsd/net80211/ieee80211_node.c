@@ -1723,7 +1723,20 @@ ieee80211_get_rate(struct ieee80211com *ic)
 struct ieee80211_node *
 ieee80211_node_alloc(struct ieee80211com *ic)
 {
-    return (struct ieee80211_node *)malloc(sizeof(struct ieee80211_node), 0, 0);
+    struct ieee80211_node *ni =
+        (struct ieee80211_node *)malloc(sizeof(struct ieee80211_node), 0, 0);
+    if (ni == NULL)
+        return NULL;
+    /* OpenBSD allocates nodes with M_ZERO; the XNU port dropped the flag.
+     * Without it every field starts as garbage: ni_refcnt begins at a random
+     * value (ieee80211_node_lateattach's ref() makes it garbage+1, so a later
+     * release can free ic_bss while it is still in use), and pointer fields
+     * such as ni_rsnie/ni_rsnie_tlv/ni_unref_arg hold garbage that
+     * ieee80211_node_cleanup will later free().  The mwx HAL dodges this by
+     * overriding ic_node_alloc with an M_ZERO allocator; zeroing here keeps
+     * the default allocator safe for every consumer (PV among them). */
+    memset(ni, 0, sizeof(*ni));
+    return ni;
 }
 
 void

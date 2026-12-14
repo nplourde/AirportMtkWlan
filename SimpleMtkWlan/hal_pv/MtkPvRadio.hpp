@@ -132,6 +132,7 @@ public:
     IOReturn setCountryCode(const char *cc) override;
 
     void clearScanningFlags() override;
+    IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;
     void suspend() override;
     void resume() override;
 

@@ -20,6 +20,46 @@
 
 #include <IOKit/IOMapper.h>
 
+/* Same aliases the mwx HAL uses: this tree's names are _ifnet and __mbuf. */
+#define ifnet _ifnet
+#define mbuf __mbuf
+
+/*
+ * The same small OpenBSD-flavored malloc/mbuf shims MtkMwx.cpp defines
+ * locally; TODO: lift them into a shared header when the two HALs can
+ * agree on one copy.
+ */
+#ifndef M_DEVBUF
+#define M_DEVBUF 0
+#endif
+#ifndef M_NOWAIT
+#define M_NOWAIT 0
+#endif
+#ifndef M_WAITOK
+#define M_WAITOK 0
+#endif
+
+static inline struct mbuf *
+m_gethdr(int how, int type)
+{
+	struct mbuf *m = NULL;
+	mbuf_gethdr(how, type, &m);
+	return m;
+}
+
+static inline struct mbuf *
+MCLGETL(struct mbuf *m, int how, size_t len)
+{
+	u_int32_t chunks = 1;
+	if (m == NULL) {
+		if (mbuf_allocpacket(how, len, &chunks, &m) != 0)
+			return NULL;
+	} else if (mbuf_getcluster(how, mbuf_type(m), len, &m) != 0) {
+		return NULL;
+	}
+	return m;
+}
+
 #define PVLOG(...) printf("MtkPvRadio: " __VA_ARGS__)
 #define PV_UNUSED(x) ((void)(x))
 
@@ -109,10 +149,10 @@ pv_dma_alloc(struct PvSoftC *sc)
 		int rsegs;
 		int error;
 		if (w.cached)
-			error = bus_dmamem_alloc_cached(NULL, w.size, w.align,
+			error = bus_dmamem_alloc_cached(0, w.size, w.align,
 			    &seg, &rsegs);
 		else
-			error = bus_dmamem_alloc(NULL, w.size, w.align, 0,
+			error = bus_dmamem_alloc(0, w.size, w.align, 0,
 			    &seg, 1, &rsegs, 0);
 		if (error || seg.buf == NULL) {
 			PVLOG("dma alloc %zu failed (%d)\n", w.size, error);
@@ -121,7 +161,7 @@ pv_dma_alloc(struct PvSoftC *sc)
 		*w.mem = seg.buf;
 		*w.pa = seg.ds_addr;
 		void *kva = NULL;
-		if (bus_dmamem_map(NULL, &seg, 1, w.size, &kva, 0) != 0 ||
+		if (bus_dmamem_map(0, &seg, 1, w.size, &kva, 0) != 0 ||
 		    kva == NULL) {
 			PVLOG("dma map %zu failed\n", w.size);
 			return ENOMEM;
@@ -171,8 +211,10 @@ pv_tx_frame(struct PvSoftC *sc, struct mbuf *m)
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	uint32_t len;
 
-	if ((m = m_defrag(m, M_DONTWAIT)) == NULL)
+	if (m_defrag(m, M_DONTWAIT) != 0) {
+		m_freem(m);
 		return ENOBUFS;
+	}
 	len = mbuf_pkthdr_len(m);
 	if (len == 0 || len > PV_FRAME_MAX) {
 		m_freem(m);
@@ -275,7 +317,8 @@ pv_rx_drain(struct PvSoftC *sc)
 			continue;
 		}
 		if (mbuf_copyback(m, 0, len,
-		    sc->sc_rxdata + (size_t)idx * PV_FRAME_MAX) != 0) {
+		    sc->sc_rxdata + (size_t)idx * PV_FRAME_MAX,
+		    M_DONTWAIT) != 0) {
 			m_freem(m);
 			sc->sc_rx_drop++;
 			continue;
@@ -369,7 +412,7 @@ pv_bgscan(struct ieee80211com *ic)
 	mbuf_pkthdr_setlen(m, hdrlen + bodylen);
 	wh = mtod(m, struct ieee80211_frame *);
 	memset(wh, 0, sizeof(*wh));
-	wh->i_fc[0] = IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_PROBEREQ;
+	wh->i_fc[0] = IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_PROBE_REQ;
 	wh->i_fc[1] = 0;
 	IEEE80211_ADDR_COPY(wh->i_addr1, bcast);
 	IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
@@ -457,7 +500,7 @@ static const uint8_t pv_channels_2ghz[] = {
 };
 
 static int
-pv_attach_net(struct PvSoftC *sc)
+pv_attach_net(struct PvSoftC *sc, IOEthernetController *controller)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
@@ -508,7 +551,7 @@ pv_attach_net(struct PvSoftC *sc)
 	ic->ic_max_rssi = 100;
 
 	if_attach(ifp);
-	ieee80211_ifattach(ifp, getController());
+	ieee80211_ifattach(ifp, controller);
 	sc->sc_net_attached = true;
 	ieee80211_media_init(ifp);
 
@@ -552,7 +595,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 	    kIOPCIConfigBaseAddress0);
 	if (sc->sc_map == NULL) {
 		PVLOG("BAR0 map failed\n");
-		free(sc, M_DEVBUF); com = NULL;
+		::free(sc); com = NULL;
 		return false;
 	}
 	sc->sc_regs = (volatile uint8_t *)sc->sc_map->getVirtualAddress();
@@ -562,33 +605,22 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		PVLOG("id %c%c%c%c version %u unsupported\n", id, id >> 8,
 		    id >> 16, id >> 24, pv_r32(sc, PV_REG_VERSION));
 		sc->sc_map->release();
-		free(sc, M_DEVBUF); com = NULL;
+		::free(sc); com = NULL;
 		return false;
 	}
 
-	/* MAC: the controller's address if the front end set one, else a
-	 * locally-administered random. The device learns it via MAC_KICK and
-	 * derives the AP's BSSID from it (locally-administered bit flipped). */
+	/* MAC: a locally-administered random, stable for the boot. The
+	 * front end may override it through kIOMACAddress on the wrapper;
+	 * the device learns the effective address via MAC_KICK and derives
+	 * the AP's BSSID from it (locally-administered bit flipped). */
 	IOEthernetAddress hwaddr;
-	IOEthernetController *c = getController();
-	memset(hwaddr.bytes, 0, sizeof(hwaddr.bytes));
-	if (c != NULL)
-		c->getEthernetAddress(&hwaddr);
-	int empty = 1;
-	for (int i = 0; i < 6; i++)
-		if (hwaddr.bytes[i] != 0)
-			empty = 0;
-	if (empty) {
-		hwaddr.bytes[0] = 0x02;
-		hwaddr.bytes[1] = arc4random() & 0xff;
-		hwaddr.bytes[2] = arc4random() & 0xff;
-		hwaddr.bytes[3] = arc4random() & 0xff;
-		hwaddr.bytes[4] = arc4random() & 0xff;
-		hwaddr.bytes[5] = arc4random() & 0xff;
-	}
+	hwaddr.bytes[0] = 0x02;
+	hwaddr.bytes[1] = arc4random() & 0xff;
+	hwaddr.bytes[2] = arc4random() & 0xff;
+	hwaddr.bytes[3] = arc4random() & 0xff;
+	hwaddr.bytes[4] = arc4random() & 0xff;
+	hwaddr.bytes[5] = arc4random() & 0xff;
 	memcpy(sc->sc_mac, hwaddr.bytes, 6);
-	if (c != NULL)
-		c->setEthernetAddress(hwaddr);
 	pv_w32(sc, PV_REG_MAC_LO, sc->sc_mac[0] | (sc->sc_mac[1] << 8) |
 	    (sc->sc_mac[2] << 16) | (sc->sc_mac[3] << 24));
 	pv_w32(sc, PV_REG_MAC_HI, sc->sc_mac[4] | (sc->sc_mac[5] << 8));
@@ -597,7 +629,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 	if (pv_dma_alloc(sc) != 0) {
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		free(sc, M_DEVBUF); com = NULL;
+		::free(sc); com = NULL;
 		return false;
 	}
 
@@ -612,7 +644,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		PVLOG("intr map failed\n");
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		free(sc, M_DEVBUF); com = NULL;
+		::free(sc); com = NULL;
 		return false;
 	}
 	sc->sc_ih = pci_intr_establish(pa.pa_pc, ih, IPL_NET, pv_intr, sc,
@@ -621,16 +653,16 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		PVLOG("intr establish failed\n");
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		free(sc, M_DEVBUF); com = NULL;
+		::free(sc); com = NULL;
 		return false;
 	}
 
-	if (pv_attach_net(sc) != 0) {
+	if (pv_attach_net(sc, getController()) != 0) {
 		pci_intr_disestablish(pa.pa_pc, sc->sc_ih);
 		sc->sc_ih = NULL;
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		free(sc, M_DEVBUF); com = NULL;
+		::free(sc); com = NULL;
 		return false;
 	}
 
@@ -650,7 +682,7 @@ MtkPvRadio::detach(IOPCIDevice *device)
 	pv_w32(sc, PV_REG_CONTROL, 0);
 	pv_w32(sc, PV_REG_INT_ENABLE, 0);
 	if (sc->sc_ih != NULL) {
-		pci_intr_disestablish(NULL, sc->sc_ih);
+		pci_intr_disestablish(0, sc->sc_ih);
 		sc->sc_ih = NULL;
 	}
 	if (sc->sc_net_attached) {
@@ -664,7 +696,7 @@ MtkPvRadio::detach(IOPCIDevice *device)
 		sc->sc_map->release();
 		sc->sc_map = NULL;
 	}
-	free(sc, M_DEVBUF);
+	::free(sc);
 	com = NULL;
 	PV_UNUSED(device);
 }
@@ -737,10 +769,10 @@ void
 MtkPvRadio::free()
 {
 	if (com != NULL) {
-		free(com, M_DEVBUF);
+		::free(com);
 		com = NULL;
 	}
-	super::free();
+	MtkHalService::free();
 }
 
 /* ---------------- MtkDriverInfo ---------------- */
@@ -817,6 +849,15 @@ MtkPvRadio::getRxRateMcs()
 void
 MtkPvRadio::clearScanningFlags()
 {
+}
+
+IOReturn
+MtkPvRadio::setMulticastList(IOEthernetAddress *addr, int count)
+{
+	/* The device bridges by 802.11 addresses; multicast filtering is the
+	 * synthetic AP's problem, and it is promiscuous on the BSS. */
+	PV_UNUSED(addr); PV_UNUSED(count);
+	return kIOReturnSuccess;
 }
 
 void

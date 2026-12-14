@@ -1162,7 +1162,8 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
     }
     
-    if (ic->ic_if.if_flags & IFF_DEBUG && ieee80211_debug) {
+    if ((ic->ic_if.if_flags & IFF_DEBUG && ieee80211_debug) ||
+        ic->ic_wcl_join_requested) {
         XYLog("%s: %c %s%c %3d%c %+4d %2dM%c %4s%c %7s%c %3s%c %.*s %s\n",
               ic->ic_if.if_xname,
               fail ? '-' : '+',
@@ -1346,11 +1347,13 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     struct ieee80211_node *ni, *nextbs, *selbs = NULL,
     *selbs2 = NULL, *selbs5 = NULL;
     uint8_t min_5ghz_rssi;
+    unsigned n_nodes = 0;
     
     ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
     
     for (; ni != NULL; ni = nextbs) {
         nextbs = RB_NEXT(ieee80211_tree, &ic->ic_tree, ni);
+        n_nodes++;
         if (ni->ni_fails) {
             /*
              * The configuration of the access points may change
@@ -1414,6 +1417,10 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     else if (selbs5)
         selbs = selbs5;
     
+    XYLog("%s: done, %u nodes, join=%d des_bssid=%s selbs=%s\n", __FUNCTION__,
+        n_nodes, ic->ic_wcl_join_requested,
+        ether_sprintf(ic->ic_des_bssid),
+        selbs ? ether_sprintf(selbs->ni_bssid) : "NULL");
     return selbs;
 }
 

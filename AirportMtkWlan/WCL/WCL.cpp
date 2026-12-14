@@ -555,6 +555,14 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
     bool supported = auth != AirportWCL::LegacyAuth::Invalid;
     ieee80211com *ic = fHalService->get80211Controller();
+    // Join-path breadcrumb: the gate state this request walks into, encoded
+    // in one code (bit0 !supported, bit1 !IFF_RUNNING, bit2 scanPending,
+    // bit3 joinPending, bit4 mac_reconfig). Which exit it then takes: 26
+    // deferred, 27 busy/unsupported, 28 full path armed.
+    MtkPvMark(ic, 25 + (supported ? 0 : 1) +
+        ((ic->ic_if.if_flags & IFF_RUNNING) ? 0 : 2) +
+        (scanPending ? 4 : 0) + (joinPending ? 8 : 0) +
+        (ic->ic_wcl_mac_reconfig ? 16 : 0));
     // Applying a private MAC restarts firmware asynchronously. WCL can issue
     // the association before that restart has completed; keep one request
     // until the HAL reports READY rather than making the user retry it.
@@ -564,11 +572,13 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         memcpy(joinBSSID, join.bssid, sizeof(joinBSSID));
         explicit_bzero(&join, sizeof(join));
         joinDeferred = joinPending = true;
+        MtkPvMark(ic, 26);
         joinTimer->setTimeoutMS(15000);
         return kIOReturnSuccess;
     }
     if (!supported || !(ic->ic_if.if_flags & IFF_RUNNING) || joinPending || scanPending) {
         explicit_bzero(&join, sizeof(join));
+        MtkPvMark(ic, 27);
         return !supported ? kIOReturnUnsupported : kIOReturnBusy;
     }
     if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
@@ -699,6 +709,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
     joinTimer->setTimeoutMS(25000);
+    MtkPvMark(ic, 28);
     if (ic->ic_state == IEEE80211_S_SCAN && ic->ic_wcl_scan_idle) {
         // The stack waits for us between scans (ieee80211_end_scan).
         ic->ic_wcl_scan_idle = false;
@@ -718,6 +729,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         ic->ic_sae_password_len = 0;
         if (ic->ic_bss)
             ieee80211_sae_free(ic->ic_bss);
+        MtkPvMark(ic, 29);
         return kIOReturnError;
     }
     return kIOReturnSuccess;
@@ -727,6 +739,11 @@ void AirportItlwmSkywalkInterface::resumeWCLJoin()
 {
     if (!joinDeferred || wclStopping)
         return;
+    if (fHalService) {
+        ieee80211com *ic = fHalService->get80211Controller();
+        if (ic)
+            MtkPvMark(ic, 30);
+    }
     AirportWCL::JoinRequest join = deferredJoin;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinDeferred = joinPending = false;
@@ -771,6 +788,11 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
 {
     auto self = OSDynamicCast(AirportItlwmSkywalkInterface, owner);
     if (self && !self->wclStopping) {
+        if (self->fHalService) {
+            ieee80211com *ic = self->fHalService->get80211Controller();
+            if (ic)
+                MtkPvMark(ic, 31);
+        }
         self->finishWCLJoin(1, 1004, kIOReturnTimeout);
         self->leaveWCLNetwork();
     }

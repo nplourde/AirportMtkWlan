@@ -825,6 +825,21 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 		return kIOReturnSuccess;
 
 	/*
+	 * Announce the reset the way mwx_init does. WCL defers a join issued
+	 * while a MAC reconfiguration is in flight and resumes it only on
+	 * DRIVER_READY, and this HAL has no other source for that event: a
+	 * join following setLLADDR (a private Wi-Fi address) would otherwise
+	 * sit in the deferred queue until its 15 s timer expires. RESET_BEGIN
+	 * lets the front end tell WiFiKit the adapter is resetting; WCL
+	 * suppresses that notice while mac_reconfig is pending, so emitting
+	 * the pair here is safe on both the reconfiguration and the plain
+	 * power-on path.
+	 */
+	if (sc->sc_ic.ic_event_handler)
+		sc->sc_ic.ic_event_handler(&sc->sc_ic,
+		    IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
+
+	/*
 	 * Rings first, then the door.
 	 *
 	 * Writing RX_COUNT and TX_COUNT resets the device's producer and
@@ -859,6 +874,10 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 	 */
 	MtkPvMark(&sc->sc_ic, 10);
 	ieee80211_begin_scan(ifp);
+
+	if (sc->sc_ic.ic_event_handler)
+		sc->sc_ic.ic_event_handler(&sc->sc_ic,
+		    IEEE80211_EVT_DRIVER_READY, NULL);
 
 	PVLOG("%s: enabled; radio %u channel %u\n", PV_DEVNAME(sc),
 	    pv_r32(sc, PV_REG_RADIO), pv_r32(sc, PV_REG_CHANNEL));

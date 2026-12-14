@@ -737,6 +737,23 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         MtkPvMark(ic, 29);
         return kIOReturnError;
     }
+
+    /*
+     * The core's scan module only does bookkeeping: entering S_SCAN tunes
+     * the helper to wherever it was left and nothing hops for us (mwx's
+     * firmware scans itself; wclScanKick runs the dwell sweep, but only
+     * for standalone scan requests). A join armed while no sweep is in
+     * flight would sit until airportd aborts it - its postscan would run
+     * against a stale table with ic_wcl_join_requested already cleared by
+     * the abort. Run the sweep here instead: this message arrives on the
+     * same serial work-loop thread wclScanKick uses, so no two sweeps can
+     * interleave. The probes land before ieee80211_end_scan's postscan,
+     * which then sees the join flag and calls node_join_bss() directly -
+     * SCAN_DONE is a no-op while a join is pending, so nothing completes
+     * the (nonexistent) WCL scan out from under us.
+     */
+    if (ic->ic_bgscan_start)
+        (*ic->ic_bgscan_start)(ic);
     return kIOReturnSuccess;
 }
 

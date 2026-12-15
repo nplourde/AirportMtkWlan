@@ -836,6 +836,21 @@ void AirportItlwmSkywalkInterface::wclScanKick(OSObject *owner, IOTimerEventSour
      * WCL scan; with no sweep, at least the begin_scan probes stand, and
      * the family's 20 s timeout closes the gap as before.
      */
+    /*
+     * Associated, a scan must not burn the association: macOS asks for
+     * scans while connected and expects the link to survive them. Open
+     * F_BGSCAN around the sweep by hand - the synchronous pv_bgscan ends
+     * it inside ieee80211_end_scan, which only takes the link-preserving
+     * branch when the flag is already set, and begin_bgscan would set it
+     * too late, after the sweep has run.
+     */
+    if (ic->ic_state == IEEE80211_S_RUN) {
+        ic->ic_flags |= IEEE80211_F_BGSCAN;
+        if (ic->ic_bgscan_start)
+            (*ic->ic_bgscan_start)(ic);
+        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+        return;
+    }
     ieee80211_begin_scan(&ic->ic_if);
     if (ic->ic_bgscan_start)
         (*ic->ic_bgscan_start)(ic);

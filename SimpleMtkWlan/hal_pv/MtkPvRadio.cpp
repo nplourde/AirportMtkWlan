@@ -227,8 +227,24 @@ pv_tx_frame(struct PvSoftC *sc, struct mbuf *m)
 		ifp->if_oerrors++;
 		return EMSGSIZE;
 	}
+	/*
+	 * Callers on two threads (main work loop: pv_start; WCL work queue:
+	 * pv_bgscan's probes and MtkPvMark) share the slot and the producer
+	 * index. Room is re-checked under the lock: the unlocked check in
+	 * pv_start can be beaten by the other thread, and the bgscan
+	 * callers do not check at all — overwriting an unconsumed slot
+	 * would corrupt a frame the device has not read yet.
+	 */
+	IOSimpleLockLock(sc->sc_tx_lock);
+	if (pv_tx_room(sc) == 0) {
+		IOSimpleLockUnlock(sc->sc_tx_lock);
+		m_freem(m);
+		ifp->if_oerrors++;
+		return ENOBUFS;
+	}
 	uint32_t idx = sc->sc_tx_prod & (PV_RING_COUNT - 1);
 	if (mbuf_copydata(m, 0, len, sc->sc_txdata + (size_t)idx * PV_FRAME_MAX) != 0) {
+		IOSimpleLockUnlock(sc->sc_tx_lock);
 		m_freem(m);
 		return ENOMEM;
 	}
@@ -238,8 +254,9 @@ pv_tx_frame(struct PvSoftC *sc, struct mbuf *m)
 	sc->sc_tx_prod++;
 	pv_w32(sc, PV_REG_TX_PRODUCER, sc->sc_tx_prod);
 	pv_w32(sc, PV_REG_TX_KICK, 1);
-	m_freem(m);
 	sc->sc_tx_pkts++;
+	IOSimpleLockUnlock(sc->sc_tx_lock);
+	m_freem(m);
 	return 0;
 }
 
@@ -250,7 +267,7 @@ pv_start(struct ifnet *ifp)
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_node *ni;
 	struct mbuf *m;
-	int borrowed;
+	int mgmt;
 	int s = splnet();
 
 	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd)) {
@@ -262,10 +279,17 @@ pv_start(struct ifnet *ifp)
 		/* Management frames first; they must flow in every state. */
 		m = mq_dequeue(&ic->ic_mgtq);
 		if (m != NULL) {
+			/*
+			 * ieee80211_send_mgmt (and tx_compressed_bar) took a
+			 * node reference for this frame and parked the node in
+			 * rcvif; it is ours to drop once the frame is sent, as
+			 * hal_mwx does.
+			 */
 			ni = (struct ieee80211_node *)mbuf_pkthdr_rcvif(m);
-			borrowed = 1;
+			mgmt = 1;
 			goto sendit;
-		}		if (ic->ic_state != IEEE80211_S_RUN ||
+		}
+		if (ic->ic_state != IEEE80211_S_RUN ||
 		    (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
 			break;
 		if (pv_tx_room(sc) == 0) {
@@ -280,16 +304,36 @@ pv_start(struct ifnet *ifp)
 			ifp->if_oerrors++;
 			continue;
 		}
-		borrowed = 0;
+		mgmt = 0;
 	sendit:
 		if (pv_tx_room(sc) == 0) {
-			/* Should not happen for management; do not lose it. */
-			mq_enqueue(&ic->ic_mgtq, m);
+			if (mgmt) {
+				/*
+				 * Should not happen for management; do not
+				 * lose it. The frame goes back with its node
+				 * reference (still in rcvif). mq_enqueue frees
+				 * the frame when the queue is full, and then
+				 * the reference is ours to drop.
+				 */
+				if (mq_enqueue(&ic->ic_mgtq, m) != 0 &&
+				    ni != NULL)
+					ieee80211_release_node(ic, ni);
+			} else {
+				/*
+				 * The other TX thread took the room between
+				 * the check above and here. A data frame has
+				 * no node in rcvif, so it cannot ride ic_mgtq.
+				 */
+				m_freem(m);
+				ifp->if_oerrors++;
+				if (ni != NULL)
+					ieee80211_release_node(ic, ni);
+			}
 			ifq_set_oactive(&ifp->if_snd);
 			break;
 		}
 		(void)pv_tx_frame(sc, m);
-		if (!borrowed && ni != NULL)
+		if (ni != NULL)
 			ieee80211_release_node(ic, ni);
 	}
 	splx(s);
@@ -383,13 +427,16 @@ pv_intr(void *arg)
 	int s = splnet();
 	uint32_t status = pv_r32(sc, PV_REG_INT_STATUS);
 
-	/* newstate runs re-entrant from here; nothing below may sleep. */
-	sc->sc_in_rx = true;
-
 	if (status == 0) {
 		splx(s);
 		return 0;
 	}
+	/*
+	 * newstate runs re-entrant from here; nothing below may sleep. Set
+	 * only past the spurious-interrupt return, which would otherwise
+	 * leave it stuck true and make pv_newstate skip its channel settle.
+	 */
+	sc->sc_in_rx = true;
 	pv_w32(sc, PV_REG_INT_STATUS, status);	/* write-1-to-clear */
 
 	if (status & PV_INT_RX)
@@ -551,6 +598,20 @@ pv_bgscan(struct ieee80211com *ic)
 		(void)pv_send_probe(sc, ic);
 		IOSleep(PV_SCAN_LISTEN_MS);
 	}
+	/*
+	 * The sweep left the radio on the last hop. Associated (wclScanKick
+	 * runs this from S_RUN as a background scan), end_scan keeps the
+	 * link, so put the radio back on the BSS's channel first: otherwise
+	 * the device sits on 149 while net80211 believes it is on the BSS's
+	 * channel, and every data frame goes out on the wrong one.
+	 */
+	if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
+	    ic->ic_bss->ni_chan != NULL &&
+	    ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC) {
+		if (pv_set_channel(sc,
+		    (uint8_t)ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan)))
+			IOSleep(PV_CHANNEL_SETTLE_MS);
+	}
 	PVLOG("bgscan done\n");
 	MtkPvMark(ic, 2);
 	/*
@@ -702,6 +763,17 @@ pv_attach_net(struct PvSoftC *sc, IOEthernetController *controller)
 
 /* ---------------- HAL ---------------- */
 
+/* Free the softc and what attach hung on it outside the DMA/BAR teardown. */
+static void
+pv_softc_free(struct PvSoftC *sc)
+{
+	if (sc->sc_tx_lock != NULL) {
+		IOSimpleLockFree(sc->sc_tx_lock);
+		sc->sc_tx_lock = NULL;
+	}
+	::free(sc);
+}
+
 bool
 MtkPvRadio::match(IOPCIDevice *device)
 {
@@ -732,11 +804,19 @@ MtkPvRadio::attach(IOPCIDevice *device)
 	struct PvSoftC *sc = com;
 	sc->sc_pci = device;
 
+	/* Before sc_map: MtkPvMark treats a mapped BAR as "TX may run". */
+	if (sc->sc_tx_lock == NULL)
+		sc->sc_tx_lock = IOSimpleLockAlloc();
+	if (sc->sc_tx_lock == NULL) {
+		pv_softc_free(sc); com = NULL;
+		return false;
+	}
+
 	sc->sc_map = device->mapDeviceMemoryWithRegister(
 	    kIOPCIConfigBaseAddress0);
 	if (sc->sc_map == NULL) {
 		PVLOG("BAR0 map failed\n");
-		::free(sc); com = NULL;
+		pv_softc_free(sc); com = NULL;
 		return false;
 	}
 	sc->sc_regs = (volatile uint8_t *)sc->sc_map->getVirtualAddress();
@@ -746,7 +826,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		PVLOG("id %c%c%c%c version %u unsupported\n", id, id >> 8,
 		    id >> 16, id >> 24, pv_r32(sc, PV_REG_VERSION));
 		sc->sc_map->release();
-		::free(sc); com = NULL;
+		pv_softc_free(sc); com = NULL;
 		return false;
 	}
 
@@ -770,7 +850,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 	if (pv_dma_alloc(sc) != 0) {
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		::free(sc); com = NULL;
+		pv_softc_free(sc); com = NULL;
 		return false;
 	}
 
@@ -785,7 +865,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		PVLOG("intr map failed\n");
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		::free(sc); com = NULL;
+		pv_softc_free(sc); com = NULL;
 		return false;
 	}
 	sc->sc_ih = pci_intr_establish(pa.pa_pc, ih, IPL_NET, pv_intr, sc,
@@ -794,7 +874,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		PVLOG("intr establish failed\n");
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		::free(sc); com = NULL;
+		pv_softc_free(sc); com = NULL;
 		return false;
 	}
 
@@ -803,7 +883,7 @@ MtkPvRadio::attach(IOPCIDevice *device)
 		sc->sc_ih = NULL;
 		pv_dma_release(sc);
 		sc->sc_map->release();
-		::free(sc); com = NULL;
+		pv_softc_free(sc); com = NULL;
 		return false;
 	}
 
@@ -837,7 +917,7 @@ MtkPvRadio::detach(IOPCIDevice *device)
 		sc->sc_map->release();
 		sc->sc_map = NULL;
 	}
-	::free(sc);
+	pv_softc_free(sc);
 	com = NULL;
 	PV_UNUSED(device);
 }
@@ -882,13 +962,16 @@ MtkPvRadio::enable(IONetworkInterface *interface)
 	for (uint32_t i = 0; i < PV_RING_COUNT; i++)
 		sc->sc_rxdesc[i].len = PV_FRAME_MAX;	/* re-offer every slot */
 	sc->sc_rx_cons = 0;
-	sc->sc_tx_prod = 0;
 	pv_w64(sc, PV_REG_RX_BASE, sc->sc_rxdesc_pa);
 	pv_w32(sc, PV_REG_RX_COUNT, PV_RING_COUNT);
 	pv_w32(sc, PV_REG_RX_CONSUMER, sc->sc_rx_cons);
+	/* The TX index restart races a bgscan breadcrumb like any fill. */
+	IOSimpleLockLock(sc->sc_tx_lock);
+	sc->sc_tx_prod = 0;
 	pv_w64(sc, PV_REG_TX_BASE, sc->sc_txdesc_pa);
 	pv_w32(sc, PV_REG_TX_COUNT, PV_RING_COUNT);
 	pv_w32(sc, PV_REG_TX_PRODUCER, sc->sc_tx_prod);
+	IOSimpleLockUnlock(sc->sc_tx_lock);
 	pv_w32(sc, PV_REG_INT_ENABLE, PV_INT_RX | PV_INT_TX | PV_INT_RADIO);
 	pv_w32(sc, PV_REG_CONTROL, PV_CTRL_ENABLE);
 	ifp->if_flags |= IFF_RUNNING;
@@ -973,7 +1056,7 @@ void
 MtkPvRadio::free()
 {
 	if (com != NULL) {
-		::free(com);
+		pv_softc_free(com);
 		com = NULL;
 	}
 	MtkHalService::free();

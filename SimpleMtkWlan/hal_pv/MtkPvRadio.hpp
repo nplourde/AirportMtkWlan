@@ -20,6 +20,7 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 
 /*
  * The device's guest-side mirror. Offsets and semantics come from
@@ -91,6 +92,15 @@ struct PvSoftC {
 	/* Ring indices, free-running, mirroring the device's u32s. */
 	uint32_t sc_rx_cons;
 	uint32_t sc_tx_prod;
+
+	/*
+	 * Serializes TX slot fill, the sc_tx_prod bump and the PRODUCER/KICK
+	 * writes. pv_start runs on the main work loop (pv_intr, if_start)
+	 * while pv_bgscan's probes and MtkPvMark breadcrumbs run on the WCL
+	 * work queue, and splnet()/splx() are no-ops in this port. Spin lock:
+	 * the section never blocks.
+	 */
+	IOSimpleLock *sc_tx_lock;
 
 	void *sc_ih;		/* pci_intr_establish handle (compat) */
 

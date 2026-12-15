@@ -337,59 +337,57 @@ m_cat(mbuf_t m, mbuf_t n)
 #define    MAXMCLBYTES    (64 * 1024)        /* largest cluster from the stack */
 
 /*
- * mbuf chain defragmenter. This function uses some evil tricks to defragment
- * an mbuf chain into a single buffer without changing the mbuf pointer.
- * This needs to know a lot of the mbuf internals to make this work.
+ * mbuf chain defragmenter, XNU-safe.
+ *
+ * The OpenBSD original rebases the chain onto m by borrowing a header mbuf
+ * and, for long frames, a cluster, then swapping internals.  Under the XNU
+ * mbuf KPI none of those internals are reachable, and the swap was
+ * compiled out: the bounce header leaked, the cluster was cleared of
+ * MBUF_EXT and freed with mbuf_free() (poisoning the cluster zone), and
+ * the non-external branch wrote the packet over m's own mbuf header and
+ * past the end of its allocation.  A fragmented transmit corrupted the
+ * mbuf zones and panicked the guest seconds later, in unrelated
+ * allocations.
+ *
+ * What is safe with KPI accessors alone: append each following segment
+ * into m's own data area, possible only when the whole packet fits there.
+ * Anything else reports EFBIG; the callers treat failure as "drop", which
+ * beats corrupting the zones.
  */
 static inline int
 m_defrag(mbuf_t m, int how)
 {
-    mbuf_t m0;
+    mbuf_t n;
+    u_char *base, *dst;
+    u_int total, mlen;
+
+    (void)how;
 
     if (mbuf_next(m) == NULL)
         return (0);
+    if (mbuf_flags(m) & MBUF_EXT)
+        return (EFBIG);             /* external first segment: unknown capacity */
 
-//    KASSERT(m->m_flags & M_PKTHDR);
-    mbuf_gethdr(how, mbuf_type(m), &m0);
-    if (m0 == NULL)
-        return (ENOBUFS);
-    if (mbuf_pkthdr_len(m) > mbuf_get_mhlen()) {
-        mbuf_getcluster(how, mbuf_type(m), mbuf_pkthdr_len(m), &m0);
-//        if (!(m0->m_flags & M_EXT)) {
-//            m_free(m0);
-//            return (ENOBUFS);
-//        }
+    total = mbuf_pkthdr_len(m);
+    mlen = (u_int)mbuf_get_mhlen();
+    if (total > mlen)
+        return (EFBIG);             /* would not fit in m's data area */
+
+    base = (u_char *)mbuf_data(m);
+    dst = base + mbuf_len(m);
+    for (n = mbuf_next(m); n != NULL; n = mbuf_next(n)) {
+        if ((u_int)(dst - base) + mbuf_len(n) > mlen)
+            return (EFBIG);         /* header lied about the total length */
+        if (mbuf_len(n) != 0) {
+            memcpy(dst, mbuf_data(n), mbuf_len(n));
+            dst += mbuf_len(n);
+        }
     }
-    mbuf_copydata(m, 0, mbuf_pkthdr_len(m), mtod(m0, void*));
-    mbuf_pkthdr_setlen(m0, mbuf_pkthdr_len(m));
-    mbuf_setlen(m0, mbuf_pkthdr_len(m));
 
-    /* free chain behind and possible ext buf on the first mbuf */
     mbuf_freem(mbuf_next(m));
     mbuf_setnext(m, NULL);
-//    if (m->m_flags & M_EXT)
-//        m_extfree(m);
-
-    /*
-     * Bounce copy mbuf over to the original mbuf and set everything up.
-     * This needs to reset or clear all pointers that may go into the
-     * original mbuf chain.
-     */
-    if (mbuf_flags(m0) & MBUF_EXT) {
-//        memcpy(&m->m_ext, &m0->m_ext, sizeof(struct mbuf_ext));
-//        MCLINITREFERENCE(m);
-//        m->m_flags |= m0->m_flags & (M_EXT|M_EXTWR);
-//        m->m_data = m->m_ext.ext_buf;
-    } else {
-        mbuf_setdata(m, mbuf_pkthdr_header(m), mbuf_pkthdr_len(m));
-        memcpy(mbuf_data(m), mbuf_data(m0), mbuf_len(m0));
-    }
-    mbuf_pkthdr_setlen(m, mbuf_len(m0));
-    mbuf_setlen(m, mbuf_len(m0));
-
-    mbuf_setflags(m0, mbuf_flags(m0) & ~(MBUF_EXT | M_EXTWR));    /* cluster is gone */
-    mbuf_free(m0);
-
+    mbuf_setlen(m, (int)(dst - base));
+    mbuf_pkthdr_setlen(m, mbuf_len(m));
     return (0);
 }
 

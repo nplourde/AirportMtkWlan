@@ -209,17 +209,18 @@ pv_tx_room(struct PvSoftC *sc)
 	return (uint32_t)PV_RING_COUNT - (sc->sc_tx_prod - cons);
 }
 
-/* Copy one defragmented frame into the next TX slot and kick. Frees m. */
+/* Copy one frame into the next TX slot and kick. Frees m. */
 static int
 pv_tx_frame(struct PvSoftC *sc, struct mbuf *m)
 {
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	uint32_t len;
 
-	if (m_defrag(m, M_DONTWAIT) != 0) {
-		m_freem(m);
-		return ENOBUFS;
-	}
+	/*
+	 * No defragment step: mbuf_copydata walks the chain, and the
+	 * in-place m_defrag shim cannot be made to work against the XNU
+	 * mbuf KPI (it corrupted the cluster pool and panicked the guest).
+	 */
 	len = mbuf_pkthdr_len(m);
 	if (len == 0 || len > PV_FRAME_MAX) {
 		m_freem(m);

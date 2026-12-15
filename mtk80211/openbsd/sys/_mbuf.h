@@ -353,13 +353,20 @@ m_cat(mbuf_t m, mbuf_t n)
  * into m's own data area, possible only when the whole packet fits there.
  * Anything else reports EFBIG; the callers treat failure as "drop", which
  * beats corrupting the zones.
+ *
+ * The room is m's whole internal buffer (mbuf_datastart .. + mbuf_maxlen),
+ * not "MHLEN from wherever the data starts": mbuf_prepend and M_ALIGN-style
+ * callers leave the data at the end of the buffer, and measuring from
+ * mbuf_data(m) ran the copy off the end of the mbuf. When the data does
+ * not start at the buffer start it is first slid down with memmove, which
+ * is done only after the whole chain is known to fit.
  */
 static inline int
 m_defrag(mbuf_t m, int how)
 {
     mbuf_t n;
-    u_char *base, *dst;
-    u_int total, mlen;
+    u_char *start, *dst;
+    size_t total, room;
 
     (void)how;
 
@@ -368,16 +375,25 @@ m_defrag(mbuf_t m, int how)
     if (mbuf_flags(m) & MBUF_EXT)
         return (EFBIG);             /* external first segment: unknown capacity */
 
-    total = mbuf_pkthdr_len(m);
-    mlen = (u_int)mbuf_get_mhlen();
-    if (total > mlen)
-        return (EFBIG);             /* would not fit in m's data area */
+    start = (u_char *)mbuf_datastart(m);
+    room = mbuf_maxlen(m);
 
-    base = (u_char *)mbuf_data(m);
-    dst = base + mbuf_len(m);
+    /* Measure the chain itself; the pkthdr length may lie. */
+    total = 0;
+    for (n = m; n != NULL; n = mbuf_next(n)) {
+        total += mbuf_len(n);
+        if (total > room)
+            return (EFBIG);         /* would not fit in m's buffer */
+    }
+
+    if ((u_char *)mbuf_data(m) != start) {
+        memmove(start, mbuf_data(m), mbuf_len(m));
+        if (mbuf_setdata(m, start, mbuf_len(m)) != 0)
+            return (EFBIG);
+    }
+
+    dst = start + mbuf_len(m);
     for (n = mbuf_next(m); n != NULL; n = mbuf_next(n)) {
-        if ((u_int)(dst - base) + mbuf_len(n) > mlen)
-            return (EFBIG);         /* header lied about the total length */
         if (mbuf_len(n) != 0) {
             memcpy(dst, mbuf_data(n), mbuf_len(n));
             dst += mbuf_len(n);
@@ -386,8 +402,9 @@ m_defrag(mbuf_t m, int how)
 
     mbuf_freem(mbuf_next(m));
     mbuf_setnext(m, NULL);
-    mbuf_setlen(m, (int)(dst - base));
-    mbuf_pkthdr_setlen(m, mbuf_len(m));
+    mbuf_setlen(m, (size_t)(dst - start));
+    if (mbuf_flags(m) & MBUF_PKTHDR)
+        mbuf_pkthdr_setlen(m, mbuf_len(m));
     return (0);
 }
 
